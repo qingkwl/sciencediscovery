@@ -39,7 +39,11 @@ async function fixture(context: TestContext) {
   const make = (name: string) => state.store.createModel({ name, model: name, baseUrl: "https://models.example.test/v1", apiToken: randomUUID() });
   const a = await make("A"), b = await make("B"), c = await make("C");
   const project = await state.store.createProject("Model selection");
-  const reopen = async () => { state.store.close(); state.store = new SessionStore(root); await state.store.load(); };
+  // [W34-①] The key is fully lazy: a reopened store does not resolve it
+  // during load(). The sync reads below (getModelApiToken et al.) need it,
+  // so reopen plays the http dispatcher's role and resolves first — the
+  // ready+10s prewarm does this in production.
+  const reopen = async () => { state.store.close(); state.store = new SessionStore(root); await state.store.load(); await state.store.ensureSecretKey(); };
   return { state, a, b, c, project, reopen, root };
 }
 
@@ -255,7 +259,15 @@ test("a queued run whose frozen model was deleted emits a structured recovery er
   const events = await state.store.listSessionRunEvents(session.id, run.id, 0);
   const failure = events.find(record => record.event.type === "run.failed");
   assert.ok(failure);
-  assert.deepEqual(failure.event, { type: "run.failed", error: "The session model is not available", errorCode: "SESSION_MODEL_UNAVAILABLE" });
+  // The terminal failure carries the workspace listing too (#1605), so the
+  // reader can offer a file the run wrote before the model was rejected. This
+  // session never wrote one, so the list is empty rather than absent.
+  assert.deepEqual(failure.event, {
+    error: "The session model is not available",
+    errorCode: "SESSION_MODEL_UNAVAILABLE",
+    files: [],
+    type: "run.failed",
+  });
 });
 
 

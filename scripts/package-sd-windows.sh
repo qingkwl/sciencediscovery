@@ -9,6 +9,8 @@
 #   bash scripts/package-sd-windows.sh
 #   # 从某个阶段续跑：code | data | sea | dist
 #   SD_REPO=E:\\package\\sd-0.4.0 bash scripts/package-sd-windows.sh dist
+#   CI 复用 dist：上游已准备后端、运行时和 Linux Runner SEA，无需 WSL
+#   bash scripts/package-sd-windows.sh dist --force
 #   # 挂独立进程（关终端/退 WorkBuddy 都照跑，日志落盘带 PKG_EXIT 终态）
 #   SD_REPO=E:\\package\\sd-0.4.0 bash scripts/package-sd-windows.sh dist --detach
 #   # 强制全量重来（忽略 stage 缓存）
@@ -156,17 +158,19 @@ do_check() {
   else
     bad "core.longpaths" "未开启（git config --global core.longpaths true）"
   fi
-  # WSL（SEA 必需）
-  if command -v wsl.exe >/dev/null 2>&1 && wsl.exe -l -q 2>/dev/null | tr -d '\0' | grep -qix "$WSL_DISTRO"; then
-    pass "WSL" "$WSL_DISTRO 已安装"
-    if wsl.exe -d "$WSL_DISTRO" -- bash -lc 'export PATH="$HOME/opt/node-'"$WSL_NODE_VER"'-linux-x64/bin:$PATH"; command -v node >/dev/null' 2>/dev/null; then
-      pass "WSL node" "$WSL_NODE_VER 就绪"
+  # dist 仅消费已构建的 Runner SEA，application 的 dist 命令会检查它们。
+  if [[ "$START_AT" != "dist" ]]; then
+    if command -v wsl.exe >/dev/null 2>&1 && wsl.exe -l -q 2>/dev/null | tr -d '\0' | grep -qix "$WSL_DISTRO"; then
+      pass "WSL" "$WSL_DISTRO 已安装"
+      if wsl.exe -d "$WSL_DISTRO" -- bash -lc 'export PATH="$HOME/opt/node-'"$WSL_NODE_VER"'-linux-x64/bin:$PATH"; command -v node >/dev/null' 2>/dev/null; then
+        pass "WSL node" "$WSL_NODE_VER 就绪"
+      else
+        warn "  [WARN] WSL 内无 Node $WSL_NODE_VER —— sea 阶段会自动安装（用户级 ~/opt），或先自行安装"
+      fi
     else
-      warn "  [WARN] WSL 内无 Node $WSL_NODE_VER —— sea 阶段会自动安装（用户级 ~/opt），或先自行安装"
+      warn "  [WARN] 未找到 WSL 发行版 $WSL_DISTRO —— sea 阶段将失败（SEA 只能在 Linux 构建）"
+      ok=0
     fi
-  else
-    warn "  [WARN] 未找到 WSL 发行版 $WSL_DISTRO —— sea 阶段将失败（SEA 只能在 Linux 构建）"
-    ok=0
   fi
   # 网络
   for host in github.com gitcode.com; do
@@ -222,8 +226,9 @@ do_data() {
   if stage_done data "$fp" && [[ -f "$DATA/envs/sd-services/pyvenv.cfg" \
       && -f "$DATA/jiuwenswarm/src/.venv/pyvenv.cfg" \
       && -f "$DATA/jiuwenswarm/src/.sciencediscovery-patches.json" \
-      && -f "$DATA/scientific-envs/bin/micromamba.exe" ]]; then
-    log "== data: 跳过（uv.lock/jw 补丁未变且产物齐全） =="; return 0
+      && -f "$DATA/scientific-envs/bin/micromamba.exe" ]] \
+      && "$DATA/envs/sd-services/Scripts/python.exe" -c "import PyInstaller" >/dev/null 2>&1; then
+    log "== data: 跳过（uv.lock/jw 补丁未变且产物齐全，PyInstaller 在位） =="; return 0
   fi
   log "== data: sd-services venv（uv sync --locked --extra candidates，Python 按 .python-version=3.12） =="
   mkdir -p "$DATA/envs"
@@ -232,14 +237,41 @@ do_data() {
   # 安装包内的演进功能整块不可用
   UV_PROJECT_ENVIRONMENT="$(cygpath -w "$DATA/envs/sd-services")" \
     uv sync --project "$REPO" --locked --extra candidates
+  # [W39] assemble §5.5b 的冻结构建从 STAGED services venv 跑 `python -m
+  # PyInstaller`（build contract 同 jw 侧），但 root 是 virtual workspace
+  # （无 [project]），uv.lock 里根本没有 PyInstaller——`uv sync --locked` 不会装
+  # 它。r22 fresh tree 首踩：assemble 死在 "No module named PyInstaller"
+  # （pre-r22 的旧 data 目录 venv 是 SIZEOPT 拆分前手工装过才碰巧能跑）。
+  # 与 08017bca（jw 侧同构修复）对齐：sync 之后显式装这一件构建工具。
+  # 版本对齐 jw 侧 uv.lock 的 pin（6.20.0 + 2026.4），assemble 对 services
+  # venv 无 lock 预检，但保持同版本可避免 jw/services 两侧 PyInstaller
+  # 行为漂移；无版本 pin 的话新 release 会改变冻出产物的字节布局。
+  uv pip install --python "$(cygpath -w "$DATA/envs/sd-services")" \
+    "pyinstaller==6.20.0" "pyinstaller-hooks-contrib==2026.4"
 
   log "== data: JiuwenSwarm（clone pinned tag + venv + patches，约 5 分钟） =="
   bash "$REPO/scripts/jiuwenswarm.sh" setup
 
   log "== data: micromamba.exe（固定版本 + SHA256 校验） =="
-  node "$REPO/scripts/fetch-managed-micromamba.mjs" \
-    --arch x86_64 --platform win32 \
-    --output "$(cygpath -w "$DATA/scientific-envs/bin/micromamba.exe")"
+  # [W39] 网络重试 6 连败是常见现场（ECONNRESET/timeout）；output 已在且
+  # sha256 与 manifest 一致时跳过下载（fetch 脚本的 --source 同样走 sha
+  # 校验，此处直接以已验证件为准）。sha 不匹配则照常重新下载。
+  local mm_out mm_want mm_have
+  mm_out="$DATA/scientific-envs/bin/micromamba.exe"
+  # require() 里不能用 MSYS 的 /d/... POSIX 路径（Windows node 解析不了，
+  # 2>/dev/null 吞错后 mm_want 为空 → 静默退回下载分支）；cygpath -m 给
+  # D:/... 正斜杠形态，JS 字符串与 require 都吃得下。
+  local mm_repo_m; mm_repo_m="$(cygpath -m "$REPO")"
+  mm_want="$(node -e "const m=require('$mm_repo_m/services/runner/src/micromamba-releases.json'); process.stdout.write((m.win32Releases&&m.win32Releases.x64&&m.win32Releases.x64.sha256)||'')" 2>/dev/null || true)"
+  mm_have=""
+  [[ -f "$mm_out" ]] && mm_have="$(sha256sum "$mm_out" | awk '{print $1}')"
+  if [[ -n "$mm_want" && "$mm_have" == "$mm_want" ]]; then
+    log "== data: micromamba.exe 已在且 sha256 匹配（$mm_want 前 16 ${mm_want:0:16}）——跳过下载 =="
+  else
+    node "$REPO/scripts/fetch-managed-micromamba.mjs" \
+      --arch x86_64 --platform win32 \
+      --output "$(cygpath -w "$DATA/scientific-envs/bin/micromamba.exe")"
+  fi
 
   # 一致性自检（assemble 的硬要求：venv 同版本）
   local v1 v2
@@ -374,14 +406,8 @@ do_dist() {
   log "== dist: 壳目录（$(basename "$WIN_DESKTOP")）依赖 =="
   pnpm -C "$WIN_DESKTOP" install --frozen-lockfile
 
-  log "== dist: shell 打包（esbuild） =="
-  node "$WIN_DESKTOP/scripts/build.mjs"
-
-  log "== dist: payload 组装（约 15-20 分钟，含全部自检门） =="
-  CODEBUDDY_SAFE_DELETE_ENABLED=0 node "$WIN_DESKTOP/scripts/assemble-backend.mjs" --expect-runner-sea
-
-  log "== dist: NSIS 安装包（1.5GB payload 压缩，约 15-30 分钟） =="
-  CODEBUDDY_SAFE_DELETE_ENABLED=0 pnpm -C "$WIN_DESKTOP" exec electron-builder --win
+  log "== dist: shell 打包、payload 组装和自检、NSIS 安装包 =="
+  CODEBUDDY_SAFE_DELETE_ENABLED=0 pnpm -C "$WIN_DESKTOP" dist --publish never
 
   local exe2=""
   exe2=$(ls -1 "$WIN_DESKTOP"/release/ScienceDiscovery-*-win-x64-setup.exe 2>/dev/null | head -1) || true

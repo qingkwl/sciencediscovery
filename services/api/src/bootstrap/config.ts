@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -49,6 +50,13 @@ export interface ServerConfig {
   modelCatalogPath: string;
   paperPythonPath: string;
   paperWorkerPath: string;
+  /**
+   * [D3 P2-2] Frozen rail: when a sd-services onedir exists, the paper
+   * worker spawns as `<exe> paper <pdf> <out>` (the dispatcher's paper
+   * entry runs the loose-file worker). Undefined keeps the venv rail
+   * (`pythonPath + workerPath`), which P3-3 retires after P4's window.
+   */
+  paperFrozenCommand?: { exe: string; args: string[] };
   port: number;
   /**
    * The port users open when another process owns the public one (the JiuwenSwarm adapter sits in front of
@@ -237,6 +245,28 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
       ? resolve(repositoryRoot, env.SCIENCE_AGENT_PAPER_PYTHON_PATH.trim())
       : resolve(dataDir, "envs/paper/bin/python"),
     paperWorkerPath: resolve(repositoryRoot, env.SCIENCE_AGENT_PAPER_WORKER_PATH?.trim() || "services/paper/paper_worker.py"),
+    // [D3 P2-2] frozen rail: an explicit env override wins when the file is
+    // actually runnable, else a sd-services onedir under the data dir (the
+    // P2-5 assemble layout) is used when present. SD_SD_SERVICES_FREEZE=0
+    // forces the venv rail (verification window). [PR #1806 review] the
+    // explicit override is now existence-checked: the shell's env values are
+    // platform-spelled (win32 `.exe`, darwin bare Mach-O), and a mismatched
+    // value used to reach PaperService as a spawn target that does not
+    // exist — a first-use failure, not a config choice. resolveMcpPython
+    // applies the same runnableFile guard to the same env var.
+    ...(() => {
+      const explicit = env.SCIENCE_AGENT_SD_SERVICES_EXE?.trim();
+      if (explicit) {
+        const exe = resolve(repositoryRoot, explicit);
+        if (existsSync(exe)) return { paperFrozenCommand: { exe, args: ["paper"] } };
+        // Unrunnable explicit value: fall through to the data-dir rail so
+        // a stale env (e.g. a pre-fix shell) degrades instead of failing
+        // the first paper dispatch.
+      }
+      if (env.SD_SD_SERVICES_FREEZE === "0") return {};
+      const frozenExe = resolve(dataDir, "frozen", "sd-services", "sd-services", "sd-services.exe");
+      return existsSync(frozenExe) ? { paperFrozenCommand: { exe: frozenExe, args: ["paper"] } } : {};
+    })(),
     port,
     ...(publicPort !== undefined ? { publicPort } : {}),
     permissionWaitTimeoutMs,
@@ -247,7 +277,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     runnerUrl: env.SCIENCE_AGENT_RUNNER_URL?.trim().replace(/\/$/, "") || "http://127.0.0.1:4311",
     sampleSession: parseBooleanFlag(env.SCIENCE_AGENT_SAMPLE_SESSION, true),
     sshConfigPath: resolve(env.SCIENCE_AGENT_SSH_CONFIG_PATH?.trim() || resolve(homedir(), ".ssh/config")),
-    staticDir: resolve(repositoryRoot, env.SCIENCE_AGENT_WEB_DIR?.trim() || "apps/web/dist"),
+    staticDir: resolve(repositoryRoot, env.SCIENCE_AGENT_WEB_DIR?.trim() || "apps/desktop/dist"),
     workspaceUpload: {
       maxFileBytes: parseByteLimit(
         "SCIENCE_AGENT_WORKSPACE_UPLOAD_MAX_FILE_BYTES",

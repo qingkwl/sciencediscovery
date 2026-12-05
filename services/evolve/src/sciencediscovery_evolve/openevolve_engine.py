@@ -29,21 +29,31 @@ import math
 import os
 import tempfile
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import events
 from .candidates import CandidateStore
+from .cancellation import (
+    CAUSE_TEXT,
+    cancelled_reason,
+    cancelled_text,
+    is_cancelled,
+    relax_stop,
+    stop_allows_finalization,
+    stop_reason_of,
+)
 from .completion import CompletionUnavailable, CompletionUsage, completion_for
 from .engine import RunSpec
 from .measurement import Dataset, missing_candidate_runtime
 from .events import Emit, finite
 from .logging_config import get_logger
+from .outcome import SCORE_KEY, normalized_criteria, raw_measurements
 from .vendor.openevolve import (
     OpenEvolveAggregator,
     OpenEvolveArchive,
     OpenEvolveStrategy,
-    SCORE_KEY,
     make_propose,
     make_run,
     make_reward,
@@ -203,6 +213,7 @@ class OpenEvolveEngine:
                 statement=str(spec.statement or ""),
                 baseline_text=spec.baseline_code,
                 baseline=baseline,
+                should_stop=should_stop,
             )
         elif mode == "npu_job":
             from .npu_job import NpuJobError, npu_client_from_spec, npu_domain
@@ -254,7 +265,7 @@ class OpenEvolveEngine:
         strategy = OpenEvolveStrategy(domain)
         store = CandidateStore(self._store_root)
         usage = _Usage()
-        reporter = _Reporter(spec, archive, domain, store, usage, emit)
+        reporter = _Reporter(spec, archive, domain, store, usage, emit, should_stop)
         archive.on_event = reporter.on_event
 
         complete = self._model_call(spec, usage, reporter, should_stop)
@@ -280,10 +291,11 @@ class OpenEvolveEngine:
                     aggregator.on_event, lambda level, message: reporter.emit(events.log(level, message)), memory,
                 )
             aggregator.seed()
-            baseline.update({
-                key: float(value) for key, value in archive.best().metrics.items()
-                if isinstance(value, (int, float)) and key != SCORE_KEY
-            })
+            # The raw measurements, not the aggregate: `relative_to_baseline`
+            # divides by these, and a criterion literally named `score` is here
+            # under its own id even though the flat dict's `score` is the
+            # aggregate.
+            baseline.update(raw_measurements(archive.best().metrics))
             return aggregator
 
         common: Dict[str, Any] = {
@@ -357,12 +369,17 @@ class OpenEvolveEngine:
                 archive = reporter.archive
                 if archive is not None:
                     archive.candidate_limit = 0
+                # Nothing was asked, so nothing failed. Without this the empty
+                # reply below becomes "the model returned an empty reply", and
+                # the node is filed as a candidate that did not run (#1468).
+                reporter.note_cancelled(iteration)
                 return "", ""
 
             # HTTP retry policy is shared with PUCT in completion_for. A valid
             # empty/capped reply must not be paid for again unchanged here.
             reply = complete(prompt, lambda spent: reporter.note_usage(iteration, spent),
-                             lambda reason: reporter.note_failure(iteration, reason))
+                             lambda reason: reporter.note_failure(iteration, reason),
+                             lambda reason: reporter.note_cancelled(iteration, reason))
             code, summary = extract_program_reply(reply)
             if not code.strip():
                 spent = usage.of(iteration)
@@ -393,6 +410,7 @@ class _Reporter:
         store: CandidateStore,
         usage: _Usage,
         emit: Emit,
+        should_stop: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.spec = spec
         self.archive = archive
@@ -406,6 +424,11 @@ class _Reporter:
         self.failures: List[str] = []
         self._empty: Dict[int, str] = {}
         self._inspiration_by_iteration: Dict[int, Optional[int]] = {}
+        # The selected parent of each attempt, kept so a failed or empty call can
+        # still report where in the tree it would have sat. Not the iteration:
+        # that is the attempt ordinal, which OpenEvolve's archive does not order
+        # by parentage.
+        self._parent_id_by_iteration: Dict[int, Optional[str]] = {}
         # Recorded from the framework's outcome and carried on `search_finished`,
         # as the PUCT reporter does: a run that stopped at 1 of 8 expansions
         # because it reached the scorecard's threshold and one that stopped
@@ -413,6 +436,16 @@ class _Reporter:
         # place that knows which.
         self._stop_reason = ""
         self._planned = spec.expansions
+        # Why the run is ending travels on the gate: a token budget and a person
+        # pressing stop want opposite things from `finish`, and the framework's
+        # own `stop_reason` cannot tell them apart.
+        self.should_stop = should_stop
+        #: Calls abandoned by a stop, and the nodes they produced. Kept out of
+        #: `_empty` and out of `failures` on purpose: the call produced nothing
+        #: and nothing about it failed.
+        self._cancelled: Dict[int, str] = {}
+        self._cancelled_nodes: set[int] = set()
+        self._cancelled_reasons: Dict[int, str] = {}
         self._lock = threading.Lock()
 
     def note_usage(self, iteration: int, spent: CompletionUsage) -> None:
@@ -429,15 +462,49 @@ class _Reporter:
                 return
             self._empty[iteration] = f"this call did not return: {reason}"
         self.emit(events.expanded(
-            iteration, None, iteration, None, False,
+            iteration, None, self._attempt_depth(iteration), None, False,
             error=f"model call failed: {reason}",
             iteration=iteration,
         ))
 
+    def note_cancelled(self, iteration: int, reason: str = "") -> None:
+        """The call was abandoned because the run was stopped.
+
+        A third outcome next to "the model answered" and "the call failed":
+        nothing came back and nothing failed. Recorded here so `_node` does not
+        have to infer it from an empty string, which is how a budget stop was
+        reported as a model that had nothing to say (#1468).
+        """
+        with self._lock:
+            self._cancelled.setdefault(
+                iteration, str(reason or "").strip() or self._cancellation_reason(),
+            )
+
+    def _cancellation_reason(self) -> str:
+        """Why the run is stopping, in words; a neutral sentence when the
+        predicate is a plain flag with no cause attached."""
+        return stop_reason_of(self.should_stop) or CAUSE_TEXT[""]
+
+    def _is_stopped(self) -> bool:
+        """The stop flag itself, ignoring the bounded relaxation `finish` uses
+        for one held-out evaluation: a relaxed evaluation must not make the run
+        look un-stopped to everything else."""
+        gate = self.should_stop
+        if gate is None:
+            return False
+        return bool(getattr(gate, "is_set", gate)())
+
     def note_empty(self, iteration: int, reason: str = "") -> None:
         """Empty reply. Emit once; skip if note_failure already emitted."""
         with self._lock:
-            if iteration in self._empty:
+            if iteration in self._empty or iteration in self._cancelled:
+                # Already explained by the call that never came back, or by the
+                # stop that abandoned it. Neither is an empty model reply.
+                return
+            if self._is_stopped():
+                # The run is ending; this candidate will never be measured, so
+                # calling it an empty reply would blame the model for the stop.
+                self._cancelled[iteration] = self._cancellation_reason()
                 return
             if reason:
                 self._empty[iteration] = reason
@@ -452,15 +519,15 @@ class _Reporter:
                 else:
                     self._empty[iteration] = "the model returned an empty reply"
         self.emit(events.expanded(
-            iteration, None, iteration, None, False,
+            iteration, None, self._attempt_depth(iteration), None, False,
             error=self._empty[iteration],
             iteration=iteration,
         ))
 
     def on_event(self, kind: str, payload: Dict[str, Any]) -> None:
         if kind == "selected":
-            self.attempted += 1
             iteration = payload["iteration"]
+            parent_id = payload.get("parent_id")
             inspiration_id = payload.get("inspiration_id")
             inspiration_iteration: Optional[int] = None
             if inspiration_id and self.archive is not None:
@@ -468,7 +535,9 @@ class _Reporter:
                 if inspiration_program is not None:
                     inspiration_iteration = inspiration_program.iteration
             with self._lock:
+                self.attempted += 1
                 self._inspiration_by_iteration[iteration] = inspiration_iteration
+                self._parent_id_by_iteration[iteration] = parent_id
             self.emit(events.selected(iteration, []))
         elif kind == "seeded":
             metrics = payload.get("metrics", {})
@@ -515,15 +584,30 @@ class _Reporter:
 
         with self._lock:
             empty = self._empty.pop(program.iteration, "")
+            cancelled = self._cancelled.pop(program.iteration, "")
             inspiration_iteration = self._inspiration_by_iteration.pop(program.iteration, None)
-        error = empty or program.error
-        if not valid:
+            self._parent_id_by_iteration.pop(program.iteration, None)
+        if not cancelled and not empty and is_cancelled(metrics):
+            # The domain marked this evaluation: it never ran, whatever the
+            # framework's empty metrics say.
+            cancelled = cancelled_reason(metrics) or self._cancellation_reason()
+        if empty:
+            # A recorded call failure keeps its own classification even if the
+            # run stops a moment later: `note_failure` already published it, and
+            # relabelling it as a cancellation would drop it from `failures`.
+            cancelled = ""
+        error = cancelled_text(cancelled) if cancelled else (empty or program.error)
+        if cancelled:
+            with self._lock:
+                self._cancelled_nodes.add(program.iteration)
+                self._cancelled_reasons[program.iteration] = cancelled
+        elif not valid:
             self.failures.append(error or "the candidate produced no score")
         else:
             self.scored += 1
 
         self.emit(events.expanded(
-            program.iteration, parent_index, program.iteration,
+            program.iteration, parent_index, self._depth_of(program),
             raw_score if valid else None, valid,
             change_summary=program.change_summary or None,
             code_hash=code_hash, code_chars=len(code) or None,
@@ -532,16 +616,31 @@ class _Reporter:
             program_id=program.program_id,
             inspiration_indexes=[inspiration_iteration] if inspiration_iteration is not None else None,
         ))
+        if cancelled:
+            # A classified event the clients already read: `expanded` carries no
+            # category, and a node nobody measured must not borrow the
+            # `candidate-failed` label (#1468).
+            self.emit(events.merged(
+                program.iteration, False, cancelled_text(cancelled), category="cancelled",
+            ))
         if valid:
-            criteria = {
-                key: float(value) for key, value in metrics.items()
-                if isinstance(value, (int, float))
-                and key not in (SCORE_KEY, "seconds")
-            }
+            # The event's `criteria` is the documented normalised half, so a
+            # criterion named `score` is published instead of being filtered
+            # out with the aggregate it shares a name with. The raw half rides
+            # alongside it: the event log is the audit record, and 0.6 behind a
+            # normalised 0.3 has to survive the process.
+            criteria = normalized_criteria(metrics)
             reward = float(self.domain.reward(metrics))
+            # Only the gate score is measured here: the archive's held-out
+            # evaluation produces it, and no per-node rollout aggregate survives
+            # the framework's rollout. Publishing the gate number again as
+            # `rollout_score` drew one measurement twice (#1457) and looked like
+            # a second, independent reading. Absent, not zero-filled: the UIs
+            # fall back to `score`.
             self.emit(events.evaluated(
                 program.iteration, reward, criteria,
-                gate_score=float(raw_score), rollout_score=float(raw_score),
+                gate_score=float(raw_score),
+                raw_criteria=raw_measurements(metrics),
             ))
 
     def _best(self, payload: Dict[str, Any]) -> None:
@@ -559,11 +658,18 @@ class _Reporter:
         reason = str(getattr(outcome, "stop_reason", "") or "")
         error = str(getattr(outcome, "error", "") or "")
         retired = int(getattr(outcome, "retired_workers", 0) or 0)
-        done = (len(self.archive.history) - 1) if self.archive is not None else 0
+        # Attempts, not archive growth: a call that never returned spent one of
+        # the round budget's rounds and emitted its own failed `expanded`, so
+        # ``len(history) - 1`` reported a healthy six-round run as five (#1457).
+        done = self.attempted
         # Carried to `search_finished` unconditionally, ordinary reasons included:
         # the summary says "made 1 of 8", and without this field the account of
         # why is unrecoverable.
         self._stop_reason = reason
+        if self._is_stopped():
+            # The framework counts rollouts, so a token-budget stop still calls
+            # its ending `max_iters`. The gate knows which budget ran out.
+            self._stop_reason = self._cancellation_reason()
         self._planned = planned
 
         if error:
@@ -574,7 +680,10 @@ class _Reporter:
                 f"{retired} workers retired — model calls failed repeatedly "
                 "enough that the framework stopped trying.",
             ))
-        if 0 <= done < planned and reason and reason not in ("max_iters", "max_calls"):
+        # Only the counts decide this. OpenEvolve's normal ending is
+        # `rounds`/`max_iters`, so silencing ordinary reasons (as PUCT does)
+        # would also silence a genuine shortfall.
+        if 0 <= done < planned and reason:
             self.emit(events.log(
                 "info",
                 f"planned {planned} expansions, ran {done}, stopped because {reason}.",
@@ -603,25 +712,28 @@ class _Reporter:
         if status != "failed" and self.archive is not None and self.archive.best_id is not None:
             best = self.archive.best()
             if best.valid and self.domain.test_shards:
-                try:
-                    valid, metrics, error = self.domain.evaluate(
-                        best.code, self.domain.test_shards,
-                    )
-                    if valid:
-                        best_test_score = float(metrics.get(SCORE_KEY) or 0.0)
-                    else:
-                        self.emit(events.log("warn", f"best candidate failed on test shards: {error}"))
-                except Exception as exc:
-                    self.emit(events.log("warn", f"test-shard evaluation failed: {exc}"))
+                best_test_score, stopped = self._final_held_out(best)
+                if stopped:
+                    # A stop that landed while the held-out evaluation was
+                    # running: the run did not finish, and saying so is what the
+                    # terminal event was missing (#1468).
+                    status = "stopped"
+                    self._stop_reason = stopped
 
+        if self._is_stopped() and not self._stop_reason:
+            # `finish` also runs on paths that never saw the framework's outcome;
+            # the gate is the only thing that knows why the run is ending.
+            self._stop_reason = self._cancellation_reason()
         best_index: Optional[int] = None
         if self.archive is not None and self.archive.best_id is not None:
             best_index = self.archive.best().iteration
-        nodes = len(self.archive.history) if self.archive is not None else 0
+        attempts, generated, evaluated, nodes = self._counts()
         self.emit(events.search_finished(
             status, best_index, nodes, best_test_score=best_test_score,
             stop_reason=self._stop_reason,
             expansions_planned=self._planned,
+            attempts=attempts, generated=generated, evaluated=evaluated,
+            archive_nodes=nodes,
         ))
 
         log.info(
@@ -629,6 +741,122 @@ class _Reporter:
             self.spec.search_id, status, nodes,
             self.archive.migrations if self.archive is not None else 0,
         )
+
+    def _final_held_out(self, best: Any) -> Tuple[Optional[float], str]:
+        """The winner's held-out score, or an honest absence and its cause.
+
+        A token or cost budget has already paid for this candidate: one bounded
+        evaluation on the held-out shards spends wall time and no tokens, and
+        its number is the only evidence in the run the search never optimised
+        against. A stop that arrives *during* that evaluation is obeyed. Either
+        way an interrupted evaluation is "not evaluated", never a candidate
+        that failed — which is the sentence that lost this number (#1468).
+        """
+        reason = self._cancellation_reason()
+        if self._is_stopped() and not stop_allows_finalization(self.should_stop):
+            self._note_not_evaluated(reason)
+            return None, reason
+
+        relaxed = self._is_stopped()
+        stopped = ""
+        for attempt in (1, 2):
+            context = relax_stop(self.should_stop) if relaxed else nullcontext()
+            try:
+                with context:
+                    valid, metrics, error = self.domain.evaluate(
+                        best.code, self.domain.test_shards,
+                    )
+                    if valid:
+                        return float(metrics.get(SCORE_KEY) or 0.0), stopped
+            except Exception as exc:  # noqa: BLE001 - a stop is not a fault
+                recorded = stopped or (self._cancellation_reason() if self._is_stopped() else "")
+                if not recorded:
+                    self.emit(events.log("warn", f"test-shard evaluation failed: {exc}"))
+                    return None, ""
+                self._note_not_evaluated(recorded)
+                return None, recorded
+
+            # The domain's own marker is the signal: a genuine invalid result is
+            # a candidate failure even if the run stopped a moment earlier.
+            marked = cancelled_reason(metrics) if is_cancelled(metrics) else ""
+            if not marked and self._is_stopped() and not str(error or "").strip():
+                marked = self._cancellation_reason()
+            if not marked:
+                self.emit(events.log("warn", f"best candidate failed on test shards: {error}"))
+                return None, ""
+            if attempt == 1 and stop_allows_finalization(self.should_stop):
+                # The budget stop landed mid-evaluation: one bounded retry.
+                stopped = marked
+                relaxed = True
+                continue
+            self._note_not_evaluated(marked)
+            return None, marked
+
+        reason = self._cancellation_reason()
+        self._note_not_evaluated(reason)
+        return None, reason
+
+    def _note_not_evaluated(self, reason: str) -> None:
+        """One sentence, used by every path that has no held-out score."""
+        self.emit(events.log(
+            "warn",
+            f"the best candidate was {cancelled_text(reason)}; no held-out score is "
+            "reported. This is an unevaluated candidate, not a candidate that failed",
+        ))
+
+    def _depth_of(self, program: Any) -> int:
+        """Generations between the root and ``program``, read off its parent chain.
+
+        The archive lets any entry parent a new program, so ancestry is not
+        iteration order: 3 -> 2 -> 0 has depth 2. The root is depth 0, and a
+        parent the archive no longer holds (or a cycle, which a corrupt ledger
+        could carry) ends the walk rather than inventing generations.
+        """
+        parent_id = program.parent_id
+        depth = 0
+        seen: set = set()
+        while parent_id and parent_id not in seen:
+            seen.add(parent_id)
+            parent = self.archive.programs.get(parent_id) if self.archive is not None else None
+            if parent is None:
+                break
+            depth += 1
+            parent_id = parent.parent_id
+        return depth
+
+    def _attempt_depth(self, iteration: int) -> int:
+        """Where a failed or empty attempt would have sat, from its selection.
+
+        Such an attempt produced no archive entry, but the ``selected`` event
+        recorded the parent it was going to rewrite. No recorded or resolvable
+        parent means 0 — never the attempt's iteration ordinal.
+        """
+        with self._lock:
+            parent_id = self._parent_id_by_iteration.get(iteration)
+        if not parent_id or self.archive is None:
+            return 0
+        parent = self.archive.programs.get(parent_id)
+        return 0 if parent is None else self._depth_of(parent) + 1
+
+    def _counts(self) -> Tuple[int, int, int, int]:
+        """The four populations, named once, for ``search_finished``.
+
+        ``attempts`` is what the expansion budget measures: every selection,
+        including a call that never returned and a candidate whose code was a
+        duplicate. ``generated`` counts distinct new programs, the seed
+        excluded — ``OpenEvolveArchive.add_program`` refuses a ``program_id``
+        it already holds, so regenerating identical code is one program.
+        ``evaluated`` counts generated candidates that reached a score.
+        ``archive`` is every stored node, the baseline included; that is what
+        ``candidates`` has always meant on this event.
+        """
+        history = list(self.archive.history) if self.archive is not None else []
+        baseline_id = getattr(self.archive, "baseline_id", None) if self.archive is not None else None
+        if isinstance(baseline_id, str):
+            generated = sum(1 for program in history if program.program_id != baseline_id)
+        else:
+            generated = sum(1 for program in history if program.iteration != 0)
+        return self.attempted, generated, self.scored, len(history)
 
 
 # --- Refusals and wiring helpers ---------------------------------------------

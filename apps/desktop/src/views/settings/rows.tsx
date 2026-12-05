@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import type { ReactNode } from "react";
+import { useId, useRef, type ReactNode } from "react";
 
 import type { Loaded } from "../../app/use-loaded.js";
 import { TEXT } from "../../text.js";
@@ -38,16 +38,20 @@ export function Group({ children, heading, actions }: {
  * One label-and-control line.
  *
  * The hint is a sibling of the title rather than part of it so that a long
- * explanation wraps on its own line instead of squeezing the control.
+ * explanation wraps on its own line instead of squeezing the control. A note
+ * is a third, full-width line under both: a sentence about the row is read
+ * across the row, and its length must never decide how wide the control is.
  */
 export function Row({
   children,
   hint,
+  note,
   title,
   tone,
 }: {
   children: ReactNode;
   hint?: string;
+  note?: ReactNode;
   title: string;
   /** `stack` puts the control on its own line, for inputs too wide to sit beside their label.
    *  `status` lays the row out as label-left + indicator-right, vertically
@@ -56,7 +60,7 @@ export function Row({
   tone?: "stack" | "status";
 }) {
   return (
-    <div className={`settings-row${tone === "stack" ? " is-stack" : tone === "status" ? " is-status" : ""}`}>
+    <div className={`settings-row${tone === "stack" ? " is-stack" : tone === "status" ? " is-status" : ""}${note ? " has-note" : ""}`}>
       <div className="row-title">
         <div>
           <strong>{title}</strong>
@@ -64,6 +68,7 @@ export function Row({
         </div>
       </div>
       <div className="row-control">{children}</div>
+      {note ? <div className="row-note-line">{note}</div> : null}
     </div>
   );
 }
@@ -74,18 +79,21 @@ export function Switch({
   disabled,
   label,
   onChange,
+  small,
   value,
 }: {
   disabled?: boolean;
   label: string;
   onChange: (next: boolean) => void;
+  /** The detail header's 32×16 variant, as the handoff draws it. */
+  small?: boolean;
   value: boolean;
 }) {
   return (
     <button
       aria-checked={value}
       aria-label={label}
-      className={`switch${value ? " is-on" : ""}`}
+      className={`switch${value ? " is-on" : ""}${small ? " is-small" : ""}`}
       disabled={disabled}
       onClick={() => onChange(!value)}
       role="switch"
@@ -95,6 +103,34 @@ export function Switch({
     </button>
   );
 }
+
+const BULK_GLYPH = {
+  "aria-hidden": true as const,
+  fill: "none",
+  height: 14,
+  stroke: "currentColor",
+  strokeLinecap: "round" as const,
+  strokeLinejoin: "round" as const,
+  strokeWidth: 2.4,
+  viewBox: "0 0 24 24",
+  width: 14,
+};
+
+/** A play mark inside a ring: the rows go on. */
+const PlayGlyph = () => (
+  <svg {...BULK_GLYPH}>
+    <circle cx="12" cy="12" r="9.2" />
+    <path d="M9 8 15.9 12 9 16Z" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+/** The power mark: the rows go off. */
+const PowerGlyph = () => (
+  <svg {...BULK_GLYPH}>
+    <path d="M6.5 4.6a9.2 9.2 0 1 0 11 0" />
+    <path d="M12 4v6.8" />
+  </svg>
+);
 
 /**
  * The two writes that act on a whole list: every row on, every row off.
@@ -106,23 +142,66 @@ export function Switch({
  *
  * They are drawn as one segmented control rather than two loose links: the
  * pair is a single choice about the list below — on or off — and a border
- * around them says so before either is read.
+ * around them says so before either is read. `toolbar` is the handoff's other
+ * drawing of the same pair: bare labels with a leading glyph, sized to stand
+ * in a page's toolbar beside its filters instead of on a line of their own.
  */
 export function BulkToggles({
   busy,
+  enableDisabled,
+  disableDisabled,
   onAll,
+  variant = "segmented",
 }: {
   busy?: boolean;
+  enableDisabled?: boolean;
+  disableDisabled?: boolean;
   onAll: (enabled: boolean) => void;
+  variant?: "segmented" | "toolbar";
 }) {
+  const inline = variant === "toolbar";
   return (
-    <div className="settings-bulk">
-      <button className="bulk-button" disabled={busy} onClick={() => onAll(true)} type="button">
+    <div className={`settings-bulk${inline ? " is-toolbar" : ""}`}>
+      <button className="bulk-button" disabled={busy || enableDisabled} onClick={() => onAll(true)} type="button">
+        {inline ? <PlayGlyph /> : null}
         {TEXT.settings.enableAll}
       </button>
-      <button className="bulk-button" disabled={busy} onClick={() => onAll(false)} type="button">
+      <button className="bulk-button" disabled={busy || disableDisabled} onClick={() => onAll(false)} type="button">
+        {inline ? <PowerGlyph /> : null}
         {TEXT.settings.disableAll}
       </button>
+    </div>
+  );
+}
+
+export function CatalogSearch({ label, placeholder = label, value, onChange }: {
+  label: string;
+  placeholder?: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  return (
+    <div className="settings-catalog-search">
+      <input
+        aria-label={label}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={placeholder}
+        ref={input}
+        type="search"
+        value={value}
+      />
+      {value !== "" ? (
+        <button
+          aria-label={TEXT.settings.skills.clearSearch}
+          onClick={() => { onChange(""); input.current?.focus(); }}
+          type="button"
+        >
+          <svg aria-hidden="true" fill="none" height="14" stroke="currentColor" strokeLinecap="round" strokeWidth="1.8" viewBox="0 0 24 24" width="14">
+            <path d="M6 6l12 12M18 6L6 18" />
+          </svg>
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -159,38 +238,80 @@ export function Select({
   );
 }
 
-/** Mutually exclusive choices, for the two- or three-way switches. */
+/** Mutually exclusive choices, for the two- or three-way switches.
+ *
+ * `disabledReason` is both the accessible description and a visible line under
+ * the control: a pill that cannot be pressed must say why, or it reads as a
+ * press that was ignored. */
 export function Pills({
+  disabled,
+  disabledReason,
   label,
   onChange,
   options,
   value,
 }: {
+  disabled?: boolean;
+  disabledReason?: string;
   label: string;
   onChange: (next: string) => void;
   options: { label: string; title?: string; value: string }[];
   value: string;
 }) {
+  const noteId = useId();
+  const describedBy = disabled && disabledReason ? noteId : undefined;
   return (
-    <div aria-label={label} className="seg-pills" role="group">
-      {options.map((option) => (
-        <button
-          aria-pressed={option.value === value}
-          className={option.value === value ? "active" : ""}
-          key={option.value}
-          onClick={() => onChange(option.value)}
-          title={option.title}
-          type="button"
-        >
-          {option.label}
-        </button>
-      ))}
+    <div className="seg-pills-field">
+      <div
+        aria-describedby={describedBy}
+        aria-label={label}
+        className="seg-pills"
+        role="group"
+      >
+        {options.map((option) => (
+          <button
+            aria-describedby={describedBy}
+            aria-pressed={option.value === value}
+            className={option.value === value ? "active" : ""}
+            disabled={disabled}
+            key={option.value}
+            onClick={() => onChange(option.value)}
+            title={disabled ? disabledReason : option.title}
+            type="button"
+          >
+            {option.label}
+          </button>
+        ))}
+      </div>
+      {describedBy ? <small className="row-note is-warn seg-pills-note" id={noteId}>{disabledReason}</small> : null}
     </div>
   );
 }
 
 export function Tag({ children, tone }: { children: ReactNode; tone?: string }) {
   return <span className={`settings-tag${tone ? ` is-${tone}` : ""}`}>{children}</span>;
+}
+
+/**
+ * A page's layout while its first read is in flight.
+ *
+ * This is the cache-miss frame only: a revisit paints the remembered answer
+ * instead. It draws the blocks the loaded page will draw, at the same sizes,
+ * so the answer lands without moving what is already on screen. The label is
+ * the one thing a screen reader announces; the blocks themselves carry no
+ * information and are hidden from it.
+ */
+export function SkeletonRegion({ children, label }: { children: ReactNode; label: string }) {
+  return (
+    <div aria-busy="true" aria-label={label} className="settings-skeleton" role="status">
+      {children}
+    </div>
+  );
+}
+
+/** One stand-in block inside a `SkeletonRegion`. Shape classes decide its size. */
+export function SkeletonBlock({ className }: { className?: string }) {
+  return <span aria-hidden="true" className={`settings-skeleton-block${className ? ` ${className}` : ""}`} />;
 }
 
 /**
@@ -202,14 +323,19 @@ export function Tag({ children, tone }: { children: ReactNode; tone?: string }) 
  *
  * Both stand-in states come back inside a section so that a page is never an
  * unlabelled blank while it fetches — the heading the user just clicked is
- * still on screen when the answer arrives underneath it.
+ * still on screen when the answer arrives underneath it. A page with a shape
+ * of its own passes `skeleton`, which replaces the single loading line only on
+ * the cache-miss path; a remembered answer is drawn by `children` as before.
  */
 export function LoadGate<T>({
   children,
   loaded,
+  skeleton,
 }: {
   children: (value: T) => ReactNode;
   loaded: Loaded<T>;
+  /** First-paint stand-in for a page whose loading state has a layout shape. */
+  skeleton?: ReactNode;
 }) {
   if (loaded.error) {
     const failure = (
@@ -235,6 +361,7 @@ export function LoadGate<T>({
     );
   }
   if (loaded.value === undefined) {
+    if (skeleton !== undefined) return <>{skeleton}</>;
     return (
       <section className="settings-section">
         <p className="settings-empty">{TEXT.settings.loading}</p>

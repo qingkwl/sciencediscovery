@@ -19,7 +19,7 @@ import { filterEnabledMcpSources } from "@sciencediscovery/mcp-sources";
 import type { ConfigurationLiveActivation, ConfigurationSnapshot } from "./configuration/types.js";
 import { normalizeSpecialistRuntime } from "./specialist-runtime/config.js";
 import type { ConfigurationScope, ConfigurationValues as ScopedConfigurationValues } from "@sciencediscovery/schema";
-import { DEFAULT_MODEL_API_VARIANT, DEFAULT_MODEL_DISCOVERY, effectiveRunnerIds, isEvidenceSessionReadOnly, normalizePermissionDescription } from "@sciencediscovery/schema";
+import { DEFAULT_MODEL_API_VARIANT, DEFAULT_MODEL_DISCOVERY, effectiveRunnerIds, isEvidenceSessionReadOnly, normalizePermissionDescription, specialistCapabilityAccess } from "@sciencediscovery/schema";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ExecutionBlocks } from "@sciencediscovery/governance";
 import { createHash, randomUUID } from "node:crypto";
@@ -29,6 +29,7 @@ import { createInterface } from "node:readline";
 import { mergePluginSettings } from "@sciencediscovery/plugin-sdk";
 import { replaceFile } from "./atomic-file.js";
 import { installedPlugins } from "./plugins/catalog.js";
+import { apiLog } from "./logging.js";
 import { PluginControl } from "./plugins/control.js";
 import { canonicalize, type AgentStateRef, VersionStore, RefStore, workspaceHeadName, withWorkspaceMutation, withWorkspaceAdmission, withWorkspaceRetirement, checkpointRetiredWorkspace } from "@sciencediscovery/cas";
 import { dirname, relative, resolve } from "node:path";
@@ -251,7 +252,7 @@ import {
   decryptSecretValue,
   encryptModelApiToken,
   encryptSecretValue,
-  loadOrCreateModelSecretKey,
+  modelSecretKey,
   normalizeApiToken,
   normalizeModelFactOverrides,
   validateLiveModel,
@@ -646,6 +647,24 @@ export class SessionEvidenceLockedError extends SessionStoreHttpError {
   constructor() { super("导入证据快照为只读，请创建新会话继续研究。", 409); }
 }
 
+/**
+ * Identity of an Artifact's logical workspace path on the desktop targets.
+ *
+ * Windows and macOS compare workspace paths case-insensitively, and macOS also
+ * treats canonically equivalent Unicode as the same file. Artifact names are
+ * stored with their original spelling, so two catalog rows can otherwise alias
+ * one physical path. Lower-then-upper folding is locale-independent, folds the
+ * cases plain `toLowerCase()` misses (Greek final sigma `ς`/`σ`, Turkish
+ * dotless i `ı`/`i`, German sharp s `ß`/`ẞ`/`SS`), and is idempotent: the folded
+ * result folds to itself. NFC keeps canonically equivalent spellings equal
+ * before and after folding. This intentionally uses the case fold as a
+ * conservative conflict test, not only pure letter case: `ß` and `ss` (and
+ * similar case-fold expansions) are refused too because macOS may alias them.
+ */
+export function artifactNameKey(name: string): string {
+  return name.normalize("NFC").toLowerCase().toUpperCase().normalize("NFC");
+}
+
 export class SessionStore {
   private readonly researchRestoration = new AsyncLocalStorage<string>();
 
@@ -735,6 +754,11 @@ export class SessionStore {
   private workspaceProvenanceCache?: WorkspaceProvenanceIndex;
   private settingsMutationQueue: Promise<void> = Promise.resolve();
   private secretKey?: Buffer;
+  /** [W34-①] Shared in-flight key resolution (telemetry fires once). */
+  private secretKeyResolution?: Promise<Buffer>;
+  /** [W34-①] `Date.now()` when `load()` began — the anchor for the
+   * model_secret_key_resolved telemetry's bootMs field. */
+  private loadStartedAtMs?: number;
   private skillIds = new Set<string>(BUNDLED_SKILL_IDS);
   private connectorIds = knownConnectorIdSet();
   // A shared JiuwenSwarm catalog cannot enforce a Project/Session Skill selection.
@@ -807,7 +831,52 @@ export class SessionStore {
   }
 
   private async loadOrCreateSecretKey(): Promise<Buffer> {
-    return loadOrCreateModelSecretKey(this.modelSecretKeyPath);
+    // [W31-①] shared process-wide memo: the DPAPI unwrap (a powershell.exe
+    // child on Windows) runs once per data dir per process even when store
+    // and custom-servers both load — CustomMcpServers resolves through the
+    // same `modelSecretKey()` helper in store/secrets.ts.
+    return modelSecretKey(this.modelSecretKeyPath);
+  }
+
+  /**
+   * [W34-①] Resolve the model-secret key on demand instead of during load().
+   *
+   * The DPAPI unwrap spawns a powershell.exe child that costs ~5s inside the
+   * startup CPU-contention window (the 14th package's session_store dark
+   * segment, measured 5371ms on a data dir with one model_secrets row).
+   * W33 already removed the tax for ciphertext-free data dirs; this removes
+   * it for data dirs WITH ciphertext too — the key resolves only when a
+   * caller actually touches a secrets surface (http secret routes call
+   * ensureSecretKey before dispatch; write paths call it before their first
+   * encrypt; the ready+10s background prewarm from W33 keeps the common case
+   * warm). Idempotent: concurrent callers share one in-flight resolution.
+   */
+  async ensureSecretKey(): Promise<void> {
+    if (this.secretKey) return;
+    // [W34-①] Resolution-time telemetry: the 14th package paid this tax
+    // INSIDE session_store during boot (5371ms, every launch for returning
+    // users); W34 moves it to the first secrets-surface touch. The boot-time
+    // mark in startup-diagnostics is what a package acceptance run greps to
+    // prove the tax actually left the startup path — without this line the
+    // session_store component's durationMs is indistinguishable between
+    // "lazy worked" and "lazy silently regressed".
+    // The in-flight promise is shared across concurrent callers (the 15th
+    // package's acceptance run logged one line per waiter); the telemetry
+    // fires inside the memoized promise exactly once, from whichever caller
+    // won the race.
+    if (!this.secretKeyResolution) {
+      const startedAt = Date.now();
+      const bootAnchor = this.loadStartedAtMs ?? startedAt;
+      this.secretKeyResolution = this.loadOrCreateSecretKey().then((key) => {
+        apiLog.info("model_secret_key_resolved", {
+          durationMs: Date.now() - startedAt,
+          trigger: new Error("resolution trigger").stack?.split("\n").slice(2, 5).join(" <- ") ?? "unknown",
+          bootMs: Date.now() - bootAnchor,
+        });
+        return key;
+      });
+    }
+    this.secretKey = await this.secretKeyResolution;
   }
 
   private encryptModelApiToken(modelId: string, apiToken: string): string {
@@ -833,6 +902,12 @@ export class SessionStore {
 
   async load(): Promise<void> {
     if (this.loaded) return;
+    // [W34-①] Boot-time anchor for the model_secret_key_resolved telemetry:
+    // how long after store-load began the key actually resolved. Negative or
+    // small values = resolved during load (regression, the 14th package's
+    // 5371ms in-session_store shape); large values = lazy resolution working
+    // (http route / write path / ready+10s prewarm).
+    this.loadStartedAtMs = Date.now();
     await mkdir(this.dataDir, { recursive: true });
     this.database = new DatabaseSync(this.catalogDatabasePath);
     this.database.exec(`
@@ -935,8 +1010,33 @@ export class SessionStore {
     });
     this.transferStore = new WorkspaceTransfers(this.database, new VersionStore(this.dataDir));
     this.shellExecutionStore = new ShellExecutions(this.database, new VersionStore(this.dataDir), this.notificationStore);
-    this.secretKey = await this.loadOrCreateSecretKey();
-    this.migrateRemoteHostTokens();
+    // [W34-①] Fully lazy key resolution. W33-1 kept the DPAPI unwrap for
+    // data dirs WITH ciphertext rows (hasAnySecret gate) — measured 5371ms
+    // inside session_store on the 14th package's real-user first start
+    // (data dir with one model_secrets row), i.e. every returning user paid
+    // the tax on every launch. Now the key resolves ONLY when a caller
+    // actually touches a secrets surface:
+    //   - remote-host token migration below (runs when legacy rows exist);
+    //   - the legacy web-proxy import below (runs when a legacy row exists);
+    //   - http secret routes (http/index.ts dispatcher calls
+    //     store.ensureSecretKey() before the secret-route chain);
+    //   - write paths (they await ensureSecretKey() before first encrypt);
+    //   - the ready+10s background prewarm (W33) keeps the common case warm
+    //     so an interactive read usually finds the key already resolved.
+    // The process-wide memo from [W31-①] still dedupes
+    // the powershell spawn across all these callers.
+    if (this.initialNeo4jPassword) {
+      // Rare opt-in env seed: the neo4j row is written during load (see
+      // seedInitialNeo4jPassword below), so the key must exist up front.
+      // This path never happens for normal users.
+      await this.ensureSecretKey();
+    }
+    // Otherwise the key resolves on first use: remote-host token migration
+    // and the legacy web-proxy import below each probe their own row
+    // counts and resolve on demand; http secret routes and write paths call
+    // ensureSecretKey() before touching ciphertext; the ready+10s prewarm
+    // (W33) keeps the common case warm.
+    await this.migrateRemoteHostTokens();
     const modelIdsWithSecrets = new Set((this.database.prepare("SELECT model_id FROM model_secrets").all() as Array<{ model_id: string }>).map((row) => row.model_id));
     const row = this.database.prepare("SELECT json FROM catalog_state WHERE id = 1").get() as { json: string } | undefined;
     let saved: Partial<Catalog> & { delegationTracks?: Subagent[] } = {};
@@ -1005,6 +1105,10 @@ export class SessionStore {
       const legacyProxyRow = this.database.prepare("SELECT encrypted_url FROM web_proxy_secret WHERE id = 1")
         .get() as { encrypted_url: string } | undefined;
       if (legacyWebProxyMode === "custom" && legacyProxyRow) {
+        // [W34-①] A legacy encrypted proxy row only exists on data dirs from
+        // pre-proxy-registry builds — resolve the key on demand for this
+        // one-time import instead of during every load.
+        await this.ensureSecretKey();
         const importedId = randomUUID();
         const legacyUrl = this.decryptModelApiToken("web:proxy", legacyProxyRow.encrypted_url);
         this.database.prepare(
@@ -1199,7 +1303,11 @@ export class SessionStore {
     // (every other field is overwritten by the pinned definition on each load,
     // so pinned upgrades always propagate).
     const specialists = [
-      ...savedSpecialists.filter((specialist) => !specialist.builtIn).map(specialist => ({ ...specialist, runtime: normalizeSpecialistRuntime(specialist.runtime) })),
+      ...savedSpecialists.filter((specialist) => !specialist.builtIn).map(specialist => ({
+        ...specialist,
+        capabilityAccess: specialistCapabilityAccess(specialist),
+        runtime: normalizeSpecialistRuntime(specialist.runtime),
+      })),
       ...BUILTIN_SPECIALISTS.map((builtin) => {
         const existing = savedSpecialists.find((candidate) => candidate.id === builtin.id);
         return existing?.builtIn
@@ -2542,6 +2650,11 @@ export class SessionStore {
     return { ids: [...this.skillIds].sort(), libraries: structuredClone(this.configurationSkillLibrarySource()), selectionAvailable: this.skillSelectionAvailable };
   }
 
+  /** Installed connector ids, so a Specialist's list can narrow but never grant one. */
+  configurationConnectorResources(): { ids: string[] } {
+    return { ids: [...this.connectorIds].sort() };
+  }
+
   private configurationMcpHeaderCredentialSource?: (target: string) => import("./configuration/mcp-header-credential-adapter.js").McpHeaderCredentialSnapshot;
   setConfigurationMcpHeaderCredentialSource(source: (target: string) => import("./configuration/mcp-header-credential-adapter.js").McpHeaderCredentialSnapshot): void { this.configurationMcpHeaderCredentialSource = source; }
   configurationMcpHeaderCredential(target: string) { return this.configurationMcpHeaderCredentialSource?.(target) ?? { items: [], current: undefined, header: undefined, version: undefined, target: "", destination: undefined }; }
@@ -2600,6 +2713,13 @@ export class SessionStore {
 
   /** No awaits or network calls inside the SQLite boundary. Domain and audit roll back together. */
   async runConfigurationTransaction<T>(sessionId: string, action: () => T): Promise<T> {
+    // [W34-①] A configuration transaction may write ciphertext
+    // (setModelApiToken / setProviderApiToken run inside the synchronous
+    // action, where an await is forbidden), so the key must be resolved
+    // BEFORE the transaction opens. hasAnySecret-style probing cannot see
+    // the token the request itself is about to store, so resolve
+    // unconditionally — memoized, zero cost after the first call.
+    await this.ensureSecretKey();
     return this.withSettingsMutation(async () => {
       await this.saveQueue;
       const session = this.assertSessionWritable(sessionId);
@@ -3106,6 +3226,7 @@ export class SessionStore {
   }
 
   async updateWebSettings(input: UpdateWebSettingsRequest): Promise<WebSettingsDetails> {
+    await this.ensureSecretKey(); // [W34-①] applyWebSettingsSync may write provider ciphertext
     this.applyWebSettingsSync(input);
     await this.saveCatalog();
     return this.getWebSettings();
@@ -3255,6 +3376,7 @@ export class SessionStore {
   }
 
   async createProxyServer(input: CreateProxyServerRequest): Promise<ProxyServer> {
+    await this.ensureSecretKey(); // [W34-①] createProxyServerSync may write proxy ciphertext
     const server = this.createProxyServerSync(input);
     await this.saveCatalog();
     return this.proxyServerSettingsView(server);
@@ -3293,6 +3415,7 @@ export class SessionStore {
   }
 
   async updateProxyServer(serverId: string, input: UpdateProxyServerRequest): Promise<ProxyServer> {
+    await this.ensureSecretKey(); // [W34-①] updateProxyServerSync may write proxy ciphertext
     const server = this.updateProxyServerSync(serverId, input);
     await this.saveCatalog();
     return this.proxyServerSettingsView(server);
@@ -3399,6 +3522,7 @@ export class SessionStore {
   }
 
   async updateMemoryGraphSettings(input: UpdateMemoryGraphSettingsRequest): Promise<Omit<MemoryGraphSettingsDetails, "memoryGraphStatus">> {
+    await this.ensureSecretKey(); // [W34-①] the neo4j password write below encrypts with the key
     const { neo4jPassword, ...settingsInput } = input;
     // 2B: fields are independent — only the keys present in the payload move.
     // Overlay provided fields on the current settings, then normalize. The
@@ -3510,7 +3634,15 @@ export class SessionStore {
 
   /** Serialize inherited settings before reading or mutating the shared catalog. */
   private withSettingsMutation<T>(mutate: () => Promise<T>): Promise<T> {
-    const result = this.settingsMutationQueue.then(mutate);
+    // [W34-①] Every settings-surface mutation may write ciphertext
+    // (setModelApiToken / setProviderApiToken / provider web keys / proxy
+    // URLs run inside the synchronous mutate body, where an await is
+    // forbidden). Resolve the key BEFORE the mutation enters the queue —
+    // memoized, so this is free after the first call. Direct callers that
+    // already await ensureSecretKey() hit the memo here.
+    const result = this.settingsMutationQueue
+      .then(() => this.ensureSecretKey())
+      .then(mutate);
     // A rejected CAS or validation must not prevent subsequent settings writes.
     this.settingsMutationQueue = result.then(() => undefined, () => undefined);
     return result;
@@ -3708,6 +3840,7 @@ export class SessionStore {
       if (source.status !== "blocked" || !source.configurationWait) return structuredClone(source);
       source.status = "queued";
       source.configurationWait = false;
+      source.blockedReason = undefined;
       source.configurationResume = { requestId: input.requestId, decision: current.view.state === "applied" ? "apply" : "dismiss",
         connectorName: current.view.capabilityId === "connector.enable" ? String(current.input.connectorId) : current.view.capabilityId };
       source.configurationNoticeMessageId = `configuration:${input.requestId}`;
@@ -3748,6 +3881,7 @@ export class SessionStore {
         }
         source.status = "queued";
         source.configurationWait = false;
+        source.blockedReason = undefined;
         source.configurationResume = { requestId: proposal.id,
           decision: proposal.state === "applied" ? "apply" : "dismiss", connectorName: proposal.connectorName };
         if (proposal.state === "applied" && choice?.view.protocolVersion !== 3) source.settingsSnapshot.enabledConnectorIds =
@@ -4091,6 +4225,7 @@ export class SessionStore {
   }
 
   async createModel(input: CreateModelProfileRequest): Promise<ModelProfile> {
+    await this.ensureSecretKey(); // [W34-①] an apiToken in the payload writes ciphertext
     const normalized = validateLiveModel(input);
     const now = new Date().toISOString();
     const profile: ModelProfile = {
@@ -4152,6 +4287,7 @@ export class SessionStore {
   }
 
   async updateModel(modelId: string, input: UpdateModelProfileRequest): Promise<ModelProfile> {
+    await this.ensureSecretKey(); // [W34-①] an apiToken in the payload writes ciphertext
     const profile = this.getModel(modelId);
     if (!profile) throw new Error("Model not found");
     const normalized = validateLiveModel(input);
@@ -4287,6 +4423,7 @@ export class SessionStore {
   }
 
   async createProvider(input: CreateModelProviderRequest): Promise<ModelProvider> {
+    await this.ensureSecretKey(); // [W34-①] an apiToken in the payload writes ciphertext
     const normalized = validateLiveProvider(input);
     const preset = input.presetId === undefined ? undefined : getModelProviderPreset(input.presetId);
     const now = new Date().toISOString();
@@ -4390,6 +4527,7 @@ export class SessionStore {
   }
 
   async updateProvider(providerId: string, input: UpdateModelProviderRequest): Promise<ModelProvider> {
+    await this.ensureSecretKey(); // [W34-①] an apiToken in the payload writes ciphertext via applyProviderCredentialSync
     const provider = this.applyProviderUpdateSync(providerId, input);
     await this.saveCatalog();
     return provider;
@@ -4797,6 +4935,8 @@ export class SessionStore {
     } = {},
     options: {
       allowUnconfiguredModel?: boolean;
+      /** A new interactive session can only bind an enabled Specialist. */
+      requireEnabledSpecialist?: boolean;
       /** Choose a saved model for a new interactive session when no default is set. */
       selectFallbackModel?: boolean;
       researchSnapshot?: Session["researchSnapshot"];
@@ -4835,8 +4975,12 @@ export class SessionStore {
       throw new Error("The task model must have a saved API token");
     }
     const now = new Date().toISOString();
-    if (governance.specialistId && !this.getSpecialist(governance.specialistId)) {
-      throw new Error("Specialist not found");
+    if (governance.specialistId) {
+      const specialist = this.getSpecialist(governance.specialistId);
+      if (!specialist) throw new Error("Specialist not found");
+      if (options.requireEnabledSpecialist && specialist.enabled === false) {
+        throw new SessionStoreHttpError("Specialist is disabled", 409, "SPECIALIST_DISABLED");
+      }
     }
     const runnerIds = governance.runnerIds === undefined ? undefined : this.validateRunnerIds(governance.runnerIds);
     const remoteRunnerHostIds = runnerIds ? runnerIds.filter((id) => id !== "local")
@@ -4949,7 +5093,18 @@ export class SessionStore {
     const connectorIds = [...new Set(input.connectorIds ?? [])];
     const unavailableConnectors = connectorIds.filter((id) => !this.connectorIds.has(id));
     if (unavailableConnectors.length) throw new Error(`Specialist connectors are unavailable: ${unavailableConnectors.join(", ")}`);
-    return { connectorIds, description, enabledSkillIds, instructions, name, runtime: normalizeSpecialistRuntime(input.runtime) };
+    if (input.capabilityAccess !== undefined && input.capabilityAccess !== "all" && input.capabilityAccess !== "specific") {
+      throw new Error("Specialist capabilityAccess must be all or specific");
+    }
+    const capabilityAccess = specialistCapabilityAccess({ capabilityAccess: input.capabilityAccess, connectorIds, enabledSkillIds });
+    const examples = input.promptExamples === undefined ? [] : input.promptExamples;
+    if (!Array.isArray(examples) || examples.length > 10
+      || examples.some((value) => typeof value !== "string" || value.trim() === "" || value.trim().length > 1000)) {
+      throw new Error("Specialist prompt examples must contain at most 10 nonempty strings of 1-1000 characters");
+    }
+    return { capabilityAccess, connectorIds, description, enabledSkillIds, instructions, name,
+      ...(input.promptExamples === undefined ? {} : { promptExamples: examples.map((value) => value.trim()) }),
+      runtime: normalizeSpecialistRuntime(input.runtime) };
   }
 
   async createSpecialist(input: CreateSpecialistRequest): Promise<Specialist> {
@@ -4968,7 +5123,7 @@ export class SessionStore {
     const specialist = this.catalog.specialists.find((candidate) => candidate.id === specialistId);
     if (!specialist) throw new Error("Specialist not found");
     const touchedCoreField = "name" in input || "description" in input || "instructions" in input
-      || "connectorIds" in input || "enabledSkillIds" in input || "runtime" in input;
+      || "connectorIds" in input || "enabledSkillIds" in input || "capabilityAccess" in input || "runtime" in input || "promptExamples" in input;
     if (specialist.builtIn) {
       // Built-in specialists are read-only except for the on/off `enabled` toggle.
       if (touchedCoreField) {
@@ -5680,11 +5835,63 @@ export class SessionStore {
     return structuredClone(artifact);
   }
 
+  /**
+   * Refuse a name that would create a second Artifact aliasing one physical
+   * workspace path. Exact same-name publishing is allowed: it appends to the
+   * existing chain. Callers that write a file first (upload/user-file routes)
+   * use this before the write so a refusal cannot overwrite existing bytes.
+   */
+  assertArtifactNameAvailable(sessionId: string, logicalName: string): void {
+    const session = this.getSession(sessionId);
+    if (!session) throw new SessionStoreHttpError("Session not found", 404);
+    // createArtifactVersion trims before it stores the name. Do the same here:
+    // a trailing space (which Windows ignores on disk) must not slip past the
+    // route's preflight and only fail after the file was written.
+    const name = logicalName.trim();
+    if (!name) throw new SessionStoreHttpError("Artifact name must not be empty", 400, "ARTIFACT_NAME_INVALID");
+    const collision = this.artifactNameCollision(sessionId, session.projectId, name);
+    if (!collision) return;
+    const current = this.catalog.artifactVersions.find((version) =>
+      version.artifactId === collision.id && version.projectId === session.projectId && version.version === collision.currentVersion)
+      ?? this.catalog.artifactVersions
+        .filter((version) => version.artifactId === collision.id && version.projectId === session.projectId)
+        .reduce<ScientificArtifactVersion | undefined>((newest, version) =>
+          !newest || version.version > newest.version ? version : newest, undefined);
+    const continueAdvice = current
+      ? `To continue that Artifact deliberately, pass artifact_id=${JSON.stringify(collision.id)} and base_version_id=${JSON.stringify(current.id)} (the base makes a stale write fail instead of overwriting).`
+      : `To continue that Artifact deliberately, pass its artifact_id=${JSON.stringify(collision.id)}.`;
+    throw new SessionStoreHttpError(
+      `ARTIFACT_NAME_COLLISION: ${JSON.stringify(name)} and existing Artifact ${collision.id} (${JSON.stringify(collision.name)}) name the same path on a case-insensitive filesystem. `
+      + `Use the existing spelling ${JSON.stringify(collision.name)} to publish a new version. ${continueAdvice}`,
+      409,
+      "ARTIFACT_NAME_COLLISION",
+    );
+  }
+
+  private artifactNameCollision(sessionId: string, projectId: string, logicalName: string): ScientificArtifact | undefined {
+    const key = artifactNameKey(logicalName);
+    return this.catalog.artifacts.find((candidate) =>
+      candidate.projectId === projectId && !candidate.deletedAt
+      && candidate.name !== logicalName
+      && artifactNameKey(candidate.name) === key
+      && this.artifactSharesResearchScope(sessionId, candidate.createdInSessionId));
+  }
+
   getArtifactByName(sessionId: string, name: string): ScientificArtifact | undefined {
     const session = this.getSession(sessionId);
     if (!session) return undefined;
-    const candidates = this.catalog.artifacts.filter((candidate) => candidate.projectId === session.projectId && candidate.name === name && !candidate.deletedAt);
-    const artifact = candidates.find((candidate) => candidate.createdInSessionId === sessionId)
+    const key = artifactNameKey(name);
+    // Names written before the case-insensitive identity guard can still differ
+    // only by case. Resolve them by their shared key so the Artifact stays
+    // readable, but prefer the exact spelling requested (this Session first,
+    // then the shared scope) over this Session's case-only row: a caller asking
+    // for REPORT.md must not receive our report.md when another row spells it
+    // exactly.
+    const candidates = this.catalog.artifacts.filter((candidate) => candidate.projectId === session.projectId
+      && artifactNameKey(candidate.name) === key && !candidate.deletedAt);
+    const artifact = candidates.find((candidate) => candidate.name === name && candidate.createdInSessionId === sessionId)
+      ?? candidates.find((candidate) => candidate.name === name && this.artifactSharesResearchScope(sessionId, candidate.createdInSessionId))
+      ?? candidates.find((candidate) => candidate.createdInSessionId === sessionId)
       ?? candidates.find((candidate) => this.artifactSharesResearchScope(sessionId, candidate.createdInSessionId));
     return artifact ? structuredClone(artifact) : undefined;
   }
@@ -5775,6 +5982,19 @@ export class SessionStore {
     if (!message || message.references?.length) return;
     message.references = structuredClone(references);
     await this.writeArray(this.messagesPath(sessionId), messages);
+  }
+
+  /**
+   * #1660/#1300: the newest stored version by number. `artifact.currentVersion`
+   * may lag behind the versions on disk, so it is never the parent of a
+   * continuation.
+   */
+  private newestArtifactVersion(projectId: string, artifactId: string): ScientificArtifactVersion | undefined {
+    return this.catalog.artifactVersions.reduce<ScientificArtifactVersion | undefined>(
+      (newest, candidate) => (candidate.artifactId === artifactId && candidate.projectId === projectId
+        && (!newest || candidate.version > newest.version)) ? candidate : newest,
+      undefined,
+    );
   }
 
   /**
@@ -5869,10 +6089,61 @@ export class SessionStore {
       throw new Error("Artifact dependency must reference a version in the same Project");
     }
     const now = new Date().toISOString();
-    let artifact = explicit ?? (input.forceNewArtifact ? undefined : this.catalog.artifacts.find((candidate) =>
+    const implicitCandidates = explicit || input.forceNewArtifact ? [] : this.catalog.artifacts.filter((candidate) =>
       candidate.projectId === projectId && candidate.name === logicalName && !candidate.deletedAt
       && this.artifactSharesResearchScope(input.sessionId, candidate.createdInSessionId)
-      && (!isEvidenceSessionReadOnly(this.getSession(candidate.createdInSessionId)) || this.isResearchRestoring(candidate.createdInSessionId))));
+      && (!isEvidenceSessionReadOnly(this.getSession(candidate.createdInSessionId)) || this.isResearchRestoring(candidate.createdInSessionId)));
+    // Prefer the Artifact this Session already created, as getArtifactByName
+    // does. Without that order, new_artifact=true could publish a Session's own
+    // product and the next path-only declaration in the same Session would still
+    // resolve to the other Session's older same-named Artifact and be refused.
+    const implicit = implicitCandidates.find((candidate) => candidate.createdInSessionId === input.sessionId)
+      ?? implicitCandidates[0];
+    // A path-only agent declaration used to join any same-named Artifact in the
+    // Project, whichever Session had created it: a fresh conversation's first
+    // product silently became v4 of another conversation's chain, and the
+    // owning Session's product changed underneath it. The chain stays
+    // Project-level, but the join is now a decision: continue deliberately with
+    // the resolved artifact_id plus its current version as base_version_id (so
+    // CAS applies), or ask for a separate Artifact. Without this gate the tool
+    // error could not be answered at all, because artifact_id and
+    // base_version_id must be supplied together. Uploads (and other explicit
+    // non-agent origins) keep their documented Project-chain behaviour: the
+    // user chose that file, and the upload surface has its own conflict policy.
+    if ((input.origin ?? "llm_declared") === "llm_declared"
+      && implicit && implicit.createdInSessionId !== input.sessionId) {
+      // The current version record may be missing from the catalog; fall back to
+      // the newest stored version so the suggested base_version_id is never an
+      // empty string (the tool schema requires at least one character).
+      const current = this.catalog.artifactVersions.find((version) =>
+        version.artifactId === implicit.id && version.projectId === projectId && version.version === implicit.currentVersion)
+        ?? this.catalog.artifactVersions
+          .filter((version) => version.artifactId === implicit.id && version.projectId === projectId)
+          .reduce<ScientificArtifactVersion | undefined>((newest, version) =>
+            !newest || version.version > newest.version ? version : newest, undefined);
+      const continueAdvice = current
+        ? `To continue it deliberately, call declare_artifact with path plus artifact_id=${JSON.stringify(implicit.id)} and base_version_id=${JSON.stringify(current.id)} `
+          + `(the base makes a stale write fail instead of overwriting). `
+        : "";
+      throw new SessionStoreHttpError(
+        `ARTIFACT_SESSION_CONFLICT: ${JSON.stringify(implicit.name)} resolves to Artifact ${implicit.id}, created in another Session `
+        + `(${JSON.stringify(implicit.createdInSessionTitle)}, ${implicit.createdInSessionId}), now at v${implicit.currentVersion}. `
+        + `Appending here would silently continue that Session's version chain. `
+        + continueAdvice
+        + `To publish this work as a new Artifact instead, call declare_artifact with path and new_artifact=true.`,
+        409,
+        "ARTIFACT_SESSION_CONFLICT",
+      );
+    }
+    let artifact = explicit ?? implicit;
+    // A new Artifact may not differ from an existing one only by case (or
+    // canonical Unicode spelling): on Windows/macOS both names resolve to one
+    // workspace file, so materialize_artifact would write them to the same path
+    // and one catalog row would hide the other. This check runs outside
+    // implicitCandidates on purpose: `forceNewArtifact` deliberately skips that
+    // exact-name lookup, and research-package restore uses it too. The same
+    // assertion is used by upload routes before they write a file.
+    if (!artifact) this.assertArtifactNameAvailable(input.sessionId, logicalName);
     if (artifact && artifact.kind !== input.kind) throw new Error("Artifact kind cannot change across versions");
     if (artifact?.origin === "server_generated" && (input.origin ?? "llm_declared") !== "server_generated") {
       throw new Error("Server-generated Artifacts accept new versions only from a server-generated writer");
@@ -5884,17 +6155,26 @@ export class SessionStore {
     // version instead; `forceNewVersion` is the caller's explicit opt-out. The
     // kind and origin guards above still run, and description/title are left
     // untouched because this is a no-op.
-    if (explicit && !input.forceNewVersion) {
-      const latest = this.catalog.artifactVersions.reduce<ScientificArtifactVersion | undefined>(
-        (newest, candidate) => (candidate.artifactId === explicit.id && candidate.projectId === projectId
-          && (!newest || candidate.version > newest.version)) ? candidate : newest,
-        undefined,
-      );
+    // #1660: the comparison runs against the resolved Artifact (`explicit ??
+    // implicit`), not only an explicitly named one. `declare_artifact` passes no
+    // artifact_id, so a path-only re-declaration in the Artifact's own Session
+    // used to append a byte-identical version with no parent. Uploads keep their
+    // documented behaviour: an explicit upload still gets the #1317 no-op, a
+    // path-only upload is not compared (a user uploading a file means it).
+    if (artifact && !input.forceNewVersion && (explicit || (input.origin ?? "llm_declared") === "llm_declared")) {
+      const latest = this.newestArtifactVersion(projectId, artifact.id);
       if (latest && latest.content.hash === input.content.hash
         && latest.content.size === input.content.size && latest.mediaType === input.mediaType) {
-        return { artifact: structuredClone(explicit), version: structuredClone(latest) };
+        return { artifact: structuredClone(artifact), version: structuredClone(latest) };
       }
     }
+    // #1660: a path-only declaration that continues an existing chain records
+    // the newest stored version as its parent, so the version is not a new
+    // first version (`currentVersion` may lag, per #1300). Deliberately NOT an
+    // input dependency: the run did not read that version, and branch copies
+    // derive their `input` (read) edges from inputArtifactVersionIds, so folding
+    // the parent in there would fabricate a read the run never performed.
+    const continuationBase = base ?? (explicit || !artifact ? undefined : this.newestArtifactVersion(projectId, artifact.id));
     if (!artifact) {
       artifact = {
         createdAt: now,
@@ -5918,8 +6198,16 @@ export class SessionStore {
       if (input.description?.trim()) artifact.description = input.description.trim();
       if (input.title?.trim()) artifact.title = input.title.trim();
     }
+    // #1660: the parent this version continues — an explicit base, or the
+    // newest stored version of a path-only continuation — also supplies the chip
+    // references when the caller sends none, exactly as an explicit revision
+    // inherits its base's chips. Without it, a path-only re-declaration that
+    // recorded a parent would still lose the references of the version it
+    // replaced.
+    const referenceSource = base ?? continuationBase;
     const version: ScientificArtifactVersion = {
-      ...(base ? { baseVersionId: base.id, ...(input.publicationId ? { publicationId: input.publicationId } : {}) } : {}),
+      ...(base ? { baseVersionId: base.id, ...(input.publicationId ? { publicationId: input.publicationId } : {}) }
+        : continuationBase ? { baseVersionId: continuationBase.id } : {}),
       artifactId: artifact.id,
       content: structuredClone(input.content),
       createdAt: now,
@@ -5928,7 +6216,8 @@ export class SessionStore {
       inputArtifactVersionIds: dependencies,
       mediaType: input.mediaType,
       projectId,
-      ...((input.references ?? base?.references)?.length ? { references: structuredClone(input.references ?? base!.references!) } : {}),
+      ...((input.references ?? referenceSource?.references)?.length
+        ? { references: structuredClone(input.references ?? referenceSource!.references!) } : {}),
       sessionId: input.sessionId,
       ...(input.sourcePath ? { sourcePath: input.sourcePath } : {}),
       ...(input.turnId ? { turnId: input.turnId } : {}),
@@ -6147,6 +6436,7 @@ export class SessionStore {
    * process itself — it is never accepted from a browser.
    */
   async setRemoteHostPrivateKey(hostId: string, privateKey: string | null): Promise<RemoteHostTarget> {
+    await this.ensureSecretKey(); // [W34-①] setRemoteHostSecret encrypts with the key
     const host = this.catalog.remoteHosts.find((candidate) => candidate.id === hostId);
     if (!host) throw new Error("Remote host not found");
     this.setRemoteHostSecret(hostId, "privateKey", privateKey);
@@ -6193,6 +6483,7 @@ export class SessionStore {
     passphrase?: string | null;
     trustHostKey?: { algorithm: string; fingerprint: string };
   }): Promise<RemoteHostTarget> {
+    await this.ensureSecretKey(); // [W34-①] token/password/privateKey fields below write ciphertext
     if (input.id === "local") throw new Error("Runner ID local is reserved for the built-in Runner");
     const alias = input.alias.trim();
     if (!/^[A-Za-z0-9._-]{1,255}$/.test(alias)) {
@@ -6335,10 +6626,21 @@ export class SessionStore {
    * secrets all live in one table under one rule, rather than leaving a row
    * that would fail to decrypt.
    */
-  private migrateRemoteHostTokens(): void {
-    if (!this.database || !this.secretKey) return;
+  /**
+   * [W34-①] Migrate legacy remote_host_secrets rows into
+   * remote_host_credentials. Now async: it resolves the DPAPI key only when
+   * legacy rows actually exist (previously it silently no-op'd when
+   * secretKey was unresolved — a lazy-resolution regression risk), so a
+   * data dir without legacy rows pays zero key-resolution cost during load.
+   */
+  private async migrateRemoteHostTokens(): Promise<void> {
+    if (!this.database) return;
     const rows = this.database.prepare("SELECT host_id, encrypted_token FROM remote_host_secrets")
       .all() as Array<{ encrypted_token: string; host_id: string }>;
+    if (!rows.length) return;
+    // Legacy rows exist — the key is genuinely needed for this migration.
+    await this.ensureSecretKey();
+    if (!this.secretKey) return;
     for (const row of rows) {
       try {
         const token = decryptSecretValue(this.secretKey, `remote-host:${row.host_id}`, row.encrypted_token);
@@ -6348,7 +6650,7 @@ export class SessionStore {
         // re-enter the token instead of failing every later host read.
       }
     }
-    if (rows.length) this.database.exec("DELETE FROM remote_host_secrets");
+    this.database.exec("DELETE FROM remote_host_secrets");
   }
 
   private setRemoteHostSecret(hostId: string, kind: RemoteHostSecretKind, value: string | null): void {
@@ -6550,7 +6852,9 @@ export class SessionStore {
     const session = this.getSession(sessionId);
     if (!session) throw new Error("Session not found");
     if (isEvidenceSessionReadOnly(session) && !this.isResearchRestoring(sessionId)) throw new SessionEvidenceLockedError();
-    if (session.archivedAt) throw new Error("Session is archived and read-only");
+    // Typed like the evidence refusal beside it: both are the Session's own
+    // write policy, so every caller answers 409 instead of a generic 500.
+    if (session.archivedAt) throw new SessionStoreHttpError("Session is archived and read-only", 409);
     return session;
   }
 
@@ -6908,6 +7212,7 @@ export class SessionStore {
 
   private createPermissionAuthorization(input: {
     action: PermissionAction;
+    description?: PermissionDescription;
     executionId?: string;
     outcome: "allowed" | "denied";
     permissionEpochId: string;
@@ -6918,10 +7223,12 @@ export class SessionStore {
     source: PermissionAuthorizationSource;
     toolCallId?: string;
   }): PermissionAuthorization {
+    const description = normalizePermissionDescription(input.description);
     return {
       action: input.action,
       approvalMode: input.session.approvalMode,
       createdAt: new Date().toISOString(),
+      ...(description ? { description } : {}),
       ...(input.executionId ? { executionId: input.executionId } : {}),
       id: randomUUID(),
       outcome: input.outcome,
@@ -7136,6 +7443,7 @@ export class SessionStore {
       if (grant) resolvedRequest.grantId = grant.id;
       const authorization = this.createPermissionAuthorization({
         action: resolvedRequest.action,
+        ...(resolvedRequest.description ? { description: resolvedRequest.description } : {}),
         ...(resolvedRequest.executionId ? { executionId: resolvedRequest.executionId } : {}),
         outcome: allowed ? "allowed" : "denied",
         permissionEpochId: permissionEpoch.id,
@@ -7236,6 +7544,7 @@ export class SessionStore {
       request.state = "allowed";
       const authorization = this.createPermissionAuthorization({
         action: request.action,
+        ...(request.description ? { description: request.description } : {}),
         ...(request.executionId ? { executionId: request.executionId } : {}),
         outcome: "allowed",
         permissionEpochId: permissionEpoch.id,
@@ -7441,7 +7750,7 @@ export class SessionStore {
     sessionId: string,
     runId: string,
     status: SessionRunStatus,
-    details: Partial<Pick<SessionRun, "assistantMessageId" | "error" | "finishedAt" | "startedAt" | "userMessageId">> = {},
+    details: Partial<Pick<SessionRun, "assistantMessageId" | "blockedReason" | "error" | "finishedAt" | "startedAt" | "userMessageId">> = {},
   ): Promise<SessionRun> {
     return await this.updateSessionRun(sessionId, runId, { ...details, status });
   }
@@ -7451,7 +7760,7 @@ export class SessionStore {
     runId: string,
     expectedStatus: SessionRunStatus,
     status: SessionRunStatus,
-    details: Partial<Pick<SessionRun, "assistantMessageId" | "error" | "finishedAt" | "startedAt" | "userMessageId">> = {},
+    details: Partial<Pick<SessionRun, "assistantMessageId" | "blockedReason" | "error" | "finishedAt" | "startedAt" | "userMessageId">> = {},
   ): Promise<SessionRun | undefined> {
     if (!this.getSession(sessionId)) throw new Error("Session not found");
     return await this.mutateArray<SessionRun, SessionRun | undefined>(this.sessionRunsPath(sessionId), (runs) => {

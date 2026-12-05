@@ -19,7 +19,7 @@ const options = (entry) => ({
   // .cjs extension: package.json is "type":"module", so Electron would load
   // a .js main entry as ESM and require would crash; a CJS bundle + .cjs is
   // the most robust combination (same for preload).
-  outfile: join(root, "dist", entry === "src/main.ts" ? "main.cjs" : "preload.cjs"),
+  outfile: join(root, "dist", entry === "src/main.ts" ? "main.cjs" : entry === "src/preload.ts" ? "preload.cjs" : "frozen-verify-probe.cjs"),
   platform: "node",
   sourcemap: true,
   target: "node20",
@@ -30,12 +30,12 @@ mkdirSync(join(root, "dist"), { recursive: true });
 if (watch) {
   // watch mode uses the context API (esbuild 0.25 dropped the watch option from build())
   const ctxs = await Promise.all(
-    ["src/main.ts", "src/preload.ts"].map((entry) => context(options(entry)))
+    ["src/main.ts", "src/preload.ts", "src/frozen-verify-probe.ts"].map((entry) => context(options(entry)))
   );
   await Promise.all(ctxs.map((c) => c.watch()));
   console.log("shell build watching -> dist/");
 } else {
-  for (const entry of ["src/main.ts", "src/preload.ts"]) {
+  for (const entry of ["src/main.ts", "src/preload.ts", "src/frozen-verify-probe.ts"]) {
     const result = buildSync(options(entry));
     if (result.errors.length) {
       console.error(result.errors);
@@ -50,10 +50,16 @@ if (watch) {
   cpSync(join(root, "src", "panel-model.webp"), join(root, "dist", "panel-model.webp"));
   // Tray icon: the window/taskbar icon comes from the exe resource,
   // but the tray needs an explicit image — ship the 256px PNG next to the
-  // bundled pages and let main.ts scale it down.
+  // bundled pages and let main.ts scale it down. This one keeps its tile: the
+  // tray sits on unknown desktop backgrounds, where a transparent mark can
+  // disappear.
   cpSync(join(root, "build", "icon-256.png"), join(root, "dist", "icon.png"));
-  // The first-run brand row draws the same app mark as the rail logo in the
-  // SPA; it lives beside the pages so their stylesheets can point at it.
-  cpSync(join(root, "build", "icon-256.png"), join(root, "dist", "app-mark.png"));
+  // The first-run brand row draws the mark the rail draws, from the renderer's
+  // own transparent asset: the shell pages and the SPA must not disagree on the
+  // cut, or the mark changes when the loading page hands over.
+  cpSync(
+    join(root, "..", "apps", "desktop", "src", "assets", "brand", "app-mark.png"),
+    join(root, "dist", "app-mark.png"),
+  );
   console.log("shell build ok -> dist/");
 }

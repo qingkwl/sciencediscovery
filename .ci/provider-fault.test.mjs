@@ -11,7 +11,7 @@ import { createPlan, fileDigest, subplan, verifyResults } from '../test/support/
 import { hostPlatform, hostArch } from '../test/support/tagged/environment.mjs';
 import { realShards } from '../test/support/tagged/execution.mjs';
 import { PROVIDER_FAULT, detectProviderFault, detectProviderFaultFromErrors, isProviderFaultOnlyWorkerFailure } from '../test/support/tagged/provider-fault.mjs';
-import { retryableCaseFailures, retryFailed, retryReportMissing, shouldRetryFailedCases } from '../test/support/tagged/retry.mjs';
+import { retryableCaseFailures, retryFailed, retryProblem, retryReportMissing, shouldRetryFailedCases } from '../test/support/tagged/retry.mjs';
 import TaggedReporter from '../test/support/tagged/playwright-reporter.mjs';
 import { reconcile } from './real-report.mjs';
 
@@ -25,6 +25,11 @@ const GATEWAY_503 = "[181001] model call failed, reason: openAI API async stream
 const UNAUTHORIZED = "[181001] model call failed, reason: openAI API async stream error: AuthenticationError: Error code: 401 - {'error': {'message': 'scripted http401'}}";
 const RATE_LIMITED = "[181001] model call failed, reason: openAI API async stream error: RateLimitError: Error code: 429 - {'error': {'message': 'scripted http429'}}";
 const DELIVERY_MISS = 'Main run must complete with readable, nonempty declared final artifacts; delivery_status=failed; run_status=failed; delivered_artifacts=0; run_error=none';
+
+// The text Nightly 45212568993 recorded for research-11, twice, unchanged.
+const IDEA_TREE_502 = 'research settled as "interrupted": Model HTTP 502: {"error":"Model stream failed after response headers: read ECONNRESET"}';
+// The same failure as Playwright reports it, with the failed expect() appended.
+const IDEA_TREE_502_WRAPPED = `${IDEA_TREE_502}\nexpect(received).toBe(expected) // Object.is equality\n\nExpected: "completed"\nReceived: "interrupted"`;
 
 const directory = t => {
   const path = mkdtempSync(join(tmpdir(), 'provider-fault-'));
@@ -214,6 +219,75 @@ test('a product failure that quotes a provider status is never soft-classified',
   assert.equal(detectProviderFault(GATEWAY_500).code, 'provider-server-error');
   assert.equal(detectProviderFault(GATEWAY_503).code, 'provider-server-error');
   assert.equal(detectProviderFault('Error: Main run failed: ' + GATEWAY_500).code, 'provider-server-error');
+});
+
+test('Idea Tree relaying the provider 502 is a provider fault, not a product failure', t => {
+  // Idea Tree's transport raises `Model HTTP <status>: <body>` for the answer
+  // the model endpoint gave (research.py), so the 502 that carried a broken
+  // stream is the gateway's outage (#1340). It must classify without the
+  // gateway's own 181001/model-call vocabulary and reach the accounting as a
+  // fault instead of `FAIL`.
+  assert.deepEqual(detectProviderFault(IDEA_TREE_502), { code: 'provider-transport', status: null });
+  assert.deepEqual(detectProviderFaultFromErrors([IDEA_TREE_502_WRAPPED]),
+    { code: 'provider-transport', status: null });
+  const { plan, written } = report(t, {
+    title: 'research-11', tags: realCaseTags, status: 'failed', errors: [IDEA_TREE_502_WRAPPED], duration: 174_000,
+  });
+  assert.equal(written.results[0].outcome, PROVIDER_FAULT);
+  assert.deepEqual(written.results[0].providerFault, { code: 'provider-transport', status: null });
+  assert.deepEqual(written.results[0].errors, [IDEA_TREE_502_WRAPPED]);
+  const verdict = verifyResults(plan, written.results);
+  assert.equal(verdict.providerFaults, 1);
+  assert.equal(verdict.failed, 0);
+  assert.ok(!verdict.problems.some(problem => problem.startsWith('FAIL:')));
+  // A relayed 5xx without a transport break keeps the status it reports.
+  assert.deepEqual(detectProviderFault('research settled as "interrupted": Model HTTP 500: {"error":"upstream database error"}'),
+    { code: 'provider-server-error', status: 500 });
+});
+
+test('Idea Tree relaying a 5xx the local proxy wrote itself stays the product failure', () => {
+  // /internal/evolve-llm does not only forward the provider's status: it also
+  // answers 5xx from its own code (`services/api/src/evolution/llm-proxy.ts`).
+  // A 502 covers every error `completeChatRequest` threw — its request
+  // validation (`packages/model/src/completion.ts:67-78`), its own aborts for a
+  // closed response, a revoked token or the 20-minute call ceiling — and the
+  // catch-all 500 is `services/api/src/http/index.ts:5044-5051`. Those are the
+  // product's failures, so the relayed 5xx must not excuse them (#1341 review).
+  const relayed = body => `research settled as "interrupted": Model HTTP ${body}`;
+  const localFailures = [
+    relayed('502: {"error":"Unsupported model parameters: stream"}'),
+    relayed('502: {"error":"Invalid model message history"}'),
+    relayed('502: {"error":"Use the shared model gateway for streaming Chat requests"}'),
+    relayed('502: {"error":"max_tokens must be a positive integer"}'),
+    relayed('502: {"error":"aborted"}'),
+    relayed('502: {"error":"The operation was aborted due to timeout"}'),
+    relayed('502: {"error":"The model provider could not be reached"}'),
+    relayed('500: {"error":"Internal server error"}'),
+  ];
+  for (const text of localFailures) assert.equal(detectProviderFault(text), null, text);
+  // The same verdict keeps a sibling gateway outage out of the case, exactly as
+  // the proxy's "no API token" refusal does.
+  assert.equal(detectProviderFaultFromErrors([localFailures[4], GATEWAY_503]), null);
+  // Playwright's appended assertion block does not change either answer.
+  assert.equal(detectProviderFault(`${localFailures[0]}\nExpected: "completed"\nReceived: "interrupted"`), null);
+  // The provider's own relayed 5xx is still provider evidence: the broken
+  // stream keeps its transport class and a provider body keeps its status.
+  assert.deepEqual(detectProviderFault(IDEA_TREE_502), { code: 'provider-transport', status: null });
+  assert.deepEqual(detectProviderFault(relayed('500: {"error":"upstream database error"}')),
+    { code: 'provider-server-error', status: 500 });
+});
+
+test('Idea Tree relaying a decision or the local proxy refusal stays the product failure', () => {
+  // A 429 is the provider's decision and a 422 is the proxy rejecting the
+  // shape, so neither is an outage.
+  assert.equal(detectProviderFault('research settled as "interrupted": Model HTTP 429: retry budget exhausted after 2 attempts: quota'), null);
+  assert.equal(detectProviderFault('research settled as "interrupted": Model HTTP 422: {"error":"Invalid Chat completion response"}'), null);
+  // A 503 "no API token" is the local /internal/evolve-llm proxy refusing the
+  // call before it reaches the provider: the product misconfigured, not an
+  // outage. The refusal also vetoes a sibling outage in the same case.
+  const refusal = 'research settled as "interrupted": Model HTTP 503: {"error":"The model this run was created with has no API token"}';
+  assert.equal(detectProviderFault(refusal), null);
+  assert.equal(detectProviderFaultFromErrors([refusal, GATEWAY_503]), null);
 });
 
 test('the reporter records a live-model gateway fault apart from a product failure', t => {
@@ -508,6 +582,40 @@ test('the shared-plan summary does not report a faulted layer as green', t => {
   assert.match(recovered.stdout, /passed after retry/);
   assert.match(recovered.stdout, /\| 1 \| 0 \| 0 \|/);
 });
+test('a retry that reported its cases is not a provider fault, whatever its exit code', () => {
+  // #1695: Playwright exits 1 for a failing case, and the retry wrote a report
+  // that already carries that FAIL. Reading the exit code alone labelled the
+  // case PROVIDER_FAULT_RETRY_FAILED, and the suite report printed it as a
+  // provider fault for a run that had no provider fault at all.
+  assert.equal(retryProblem({ code: 1, reported: { results: [{ outcome: 'FAIL' }], errors: [] } }), undefined);
+  assert.equal(retryProblem({ code: 1, reported: { results: [{ outcome: PROVIDER_FAULT }], errors: [] } }), undefined);
+  assert.equal(retryProblem({ code: 0, reported: { results: [{ outcome: 'PASS' }], errors: [] } }), undefined);
+  // What the exit code can still be: every retried case passed, none was
+  // reported, or nothing was written at all.
+  assert.equal(retryProblem({ code: 2, reported: { results: [{ outcome: 'PASS' }], errors: ['global error'] } }), retryFailed(2));
+  assert.equal(retryProblem({ code: 1, reported: { results: [], errors: ['no case ran'] } }), retryFailed(1));
+  assert.equal(retryProblem({ code: 1, reported: undefined }), retryFailed(1));
+  assert.equal(retryProblem({ code: 0, reported: undefined }), retryReportMissing);
+});
+
+test('the retry audit reads the report the retry actually writes, not a verdict', (t) => {
+  // The reporter writes `{ results, errors }` and returns its verdict to
+  // Playwright, so a rule keyed on `reported.status` could never fire. A global
+  // error is the case it was meant for: the report says every case passed and
+  // the process still exits non-zero.
+  const passedThenFailed = report(t, {
+    title: 'a case passed while the process failed', tags: realCaseTags, status: 'passed', errors: ['worker crashed after the last case'], duration: 1_000,
+  }).written;
+  assert.equal(passedThenFailed.status, undefined, 'the report gained a verdict the audit was told to read');
+  assert.deepEqual(passedThenFailed.results.map(result => result.outcome), ['PASS']);
+  assert.equal(retryProblem({ code: 1, reported: passedThenFailed }), retryFailed(1));
+
+  const caseFailed = report(t, {
+    title: 'a case failed in the retry', tags: realCaseTags, status: 'failed', errors: [], duration: 1_000,
+  }).written;
+  assert.equal(retryProblem({ code: 1, reported: caseFailed }), undefined, 'a reported FAIL became a provider fault again');
+});
+
 test('every executed failure is eligible for one complete retry', () => {
   const transport = { outcome: PROVIDER_FAULT, providerFault: { code: 'provider-transport', status: null } };
   const serverError = { outcome: PROVIDER_FAULT, providerFault: { code: 'provider-server-error', status: 503 } };

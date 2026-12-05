@@ -40,7 +40,9 @@
 @import "./design.css";
 @import "./landing.css";
 @import "./system-settings.css";
+@import "./mcp-settings.css";
 @import "./feedback.css";
+@import "./specialists.css";
 @import "./evolve.css";
 @import "./memory.css";
 @import "./idea-tree.css";
