@@ -10,11 +10,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   AccountApiError,
+  accountsConfigured,
   fetchAccountMe,
   fetchAccountUsage,
   huaweiSignInUrl,
-  listAccountLedger,
+  listAccountLedgerAll,
   listAccountSessions,
+  MAX_LEDGER_ROWS,
   revokeAccountDevice,
   updateAccountProfile,
   type AccountLedgerRow,
@@ -22,6 +24,9 @@ import {
   type AccountUsageRecord,
 } from "../auth/account.js";
 import { useLanguage } from "../app/use-language.js";
+import { browserSignInAvailable, startBrowserSignIn, type BrowserSignInFlow } from "../auth/browser-signin.js";
+import { ensureFreshAccountSession } from "../auth/session-refresh.js";
+import { recoverDeniedSession } from "../auth/run-session.js";
 import type { UserSession } from "../auth/session.js";
 import { TEXT } from "../text.js";
 import {
@@ -47,15 +52,25 @@ interface Props {
 const WEEK_DAYS = 7;
 const DAY_MS = 86_400_000;
 const PAGE_SIZES = [10, 30, 50, 100] as const;
-/** The ledger endpoint's own ceiling; one request fills several UI pages. */
-const LEDGER_CHUNK = 100;
-/** The most rows the page will read or show. A busy account's spending history
- *  can be long, and the UI is a reading surface, not an export: the database
- *  keeps the same ceiling per kind, so this is the whole history the page ever
- *  asks for. */
-export const MAX_LEDGER_ROWS = 1000;
-/** Guard against a page number that would walk an unreasonably long ledger. */
-const MAX_CHUNK_ROUNDS = 20;
+/** The reader's page size, kept on this device. */
+const PAGE_SIZE_STORAGE_KEY = "sciencediscovery-account-page-size";
+
+function readStoredPageSize(): number {
+  try {
+    const stored = Number(globalThis.localStorage?.getItem(PAGE_SIZE_STORAGE_KEY));
+    return (PAGE_SIZES as readonly number[]).includes(stored) ? stored : PAGE_SIZES[0];
+  } catch {
+    return PAGE_SIZES[0];
+  }
+}
+
+function storePageSize(size: number): void {
+  try {
+    globalThis.localStorage?.setItem(PAGE_SIZE_STORAGE_KEY, String(size));
+  } catch {
+    // Local preference only; blocked storage must not break the page.
+  }
+}
 
 function matchesFilter(row: AccountLedgerRow, filter: Filter): boolean {
   return filter === "all" || (filter === "earned" ? row.delta > 0 : row.delta < 0);
@@ -98,23 +113,50 @@ export interface RewardProgress {
   doneDays: number;
   /** The slot to mark as the current day; -1 when this cycle is complete. */
   todaySlot: number;
-  /** Days of signing in still needed to collect the seventh-day bonus. */
+  /** Consecutive check-ins still needed after the highlighted day. */
   remaining: number;
 }
 
 /**
  * The seven-day strip's state.
  *
- * Today's reward is already a ledger row, so the cycle counts it: four
- * check-ins mean days 1–4 are done and the fourth slot is the one to mark.
- * Highlighting `cycle` instead would point at day five while the hint still
- * says three days are missing.
+ * `streak` is the run of consecutive days ending at the latest check-in. Today's
+ * reward is already a ledger row, so the run counts it: four consecutive days
+ * mean days 1–4 are done and the fourth slot is the one to mark. Highlighting
+ * `cycle` instead would point at day five while the hint still says three days
+ * are missing.
  */
-export function rewardProgress(checkins: number, checkedInToday: boolean): RewardProgress {
-  const cycle = checkins % WEEK_DAYS;
-  const remaining = cycle === 0 ? WEEK_DAYS : WEEK_DAYS - cycle;
-  const doneDays = checkedInToday ? (cycle === 0 && checkins > 0 ? WEEK_DAYS : cycle) : cycle;
+export function rewardProgress(streak: number, checkedInToday: boolean): RewardProgress {
+  const cycle = streak % WEEK_DAYS;
+  const doneDays = checkedInToday ? (cycle === 0 && streak > 0 ? WEEK_DAYS : cycle) : cycle;
+  // The hint counts the days after the highlighted one, so every pending state
+  // keeps the invariant todaySlot + 1 + remaining === 7. A fresh account has
+  // today as day one and needs six more days; a finished seventh day starts a
+  // new cycle and needs seven again.
+  const remaining = doneDays === WEEK_DAYS
+    ? WEEK_DAYS
+    : WEEK_DAYS - doneDays - (checkedInToday ? 0 : 1);
   return { doneDays, todaySlot: checkedInToday ? doneDays - 1 : doneDays, remaining };
+}
+
+/**
+ * The streak the seven-day strip should follow.
+ *
+ * `streak` describes the run ending at `lastDate`. A run that ended before
+ * yesterday is already broken: the next check-in starts at day one, so showing
+ * the old run's progress would promise a bonus that is further away. Older
+ * services omit `streak`; their accumulated total is the only number available
+ * and stays the fallback.
+ */
+export function stripStreak(
+  summary: { total: number; lastDate: string | null; streak?: number } | undefined,
+  today: string,
+  yesterday: string,
+  ledgerCheckins: number,
+): number {
+  if (!summary) return ledgerCheckins;
+  if (summary.streak === undefined) return summary.total;
+  return summary.lastDate === today || summary.lastDate === yesterday ? summary.streak : 0;
 }
 
 export function AccountPage({
@@ -128,9 +170,8 @@ export function AccountPage({
   // `TEXT`, so a language switch has to re-render this page (#1394).
   useLanguage();
   const [ledger, setLedger] = useState<AccountLedgerRow[]>([]);
-  const [ledgerEnd, setLedgerEnd] = useState(false);
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState<number>(PAGE_SIZES[0]);
+  const [pageSize, setPageSize] = useState<number>(() => readStoredPageSize());
   const [jump, setJump] = useState("");
   const [sessions, setSessions] = useState<AccountSessionRow[]>([]);
   const [records, setRecords] = useState<AccountUsageRecord[]>([]);
@@ -140,7 +181,7 @@ export function AccountPage({
   const [ledgerCapped, setLedgerCapped] = useState(false);
   /** The service's own count of daily check-ins. Counting the loaded ledger page
    *  instead loses today's row once enough newer usage rows fill it. */
-  const [checkinSummary, setCheckinSummary] = useState<{ total: number; lastDate: string | null }>();
+  const [checkinSummary, setCheckinSummary] = useState<{ total: number; lastDate: string | null; streak?: number }>();
   const [filter, setFilter] = useState<Filter>("all");
   const [openRecord, setOpenRecord] = useState<number>();
   const [editingName, setEditingName] = useState(false);
@@ -165,77 +206,14 @@ export function AccountPage({
   onSignOutRef.current = onSignOut;
   const accessToken = account.accessToken;
 
-  // The ledger is cursor-paginated: the newest-first chunk can be extended as
-  // the reader walks to later pages, and the cursor stops at the oldest entry.
-  const cursorRef = useRef<number | null>(null);
-  const endRef = useRef(false);
-  const loadingRef = useRef(false);
-  /** The first page is fetched by `load` together with the other account data;
-   *  a cursor read starting at the same time would fetch that page again and
-   *  append a duplicate copy of the newest rows. */
-  const reloadingRef = useRef(false);
-  /** How many rows are already held; the cap is decided per fetch, not by a
-   *  render, because two cursor reads can be in flight from different triggers. */
-  const loadedCountRef = useRef(0);
-  const rowsRef = useRef<AccountLedgerRow[]>([]);
-  rowsRef.current = ledger;
-  const filterRef = useRef<Filter>(filter);
-  filterRef.current = filter;
-
-  const fetchLedgerChunk = useCallback(async (): Promise<AccountLedgerRow[]> => {
-    if (loadingRef.current || reloadingRef.current) return [];
-    const room = MAX_LEDGER_ROWS - loadedCountRef.current;
-    if (room <= 0) {
-      endRef.current = true;
-      setLedgerEnd(true);
-      setLedgerCapped(true);
-      return [];
-    }
-    loadingRef.current = true;
-    try {
-      const chunk = await listAccountLedger(accessToken, Math.min(LEDGER_CHUNK, room), cursorRef.current ?? undefined);
-      cursorRef.current = chunk.nextBeforeId;
-      loadedCountRef.current += chunk.items.length;
-      const capped = loadedCountRef.current >= MAX_LEDGER_ROWS;
-      endRef.current = chunk.nextBeforeId === null || capped;
-      setLedgerEnd(endRef.current);
-      setLedgerCapped(capped);
-      setLedger((previous) => [...previous, ...chunk.items]);
-      return chunk.items;
-    } finally {
-      loadingRef.current = false;
-    }
-  }, [accessToken]);
-
-  /** Walk the cursor until the wanted window is covered (or the ledger ends).
-   *  Starting from the live rows keeps a jump consistent with what is shown. */
-  const ensureRows = useCallback(async (needed: number) => {
-    let rows = rowsRef.current;
-    for (let round = 0; round < MAX_CHUNK_ROUNDS; round += 1) {
-      if (rows.filter((row) => matchesFilter(row, filterRef.current)).length > needed || endRef.current) return;
-      // Another pass is already extending the list; it will re-trigger this one.
-      if (loadingRef.current) return;
-      const chunk = await fetchLedgerChunk();
-      if (chunk.length === 0) return;
-      rows = [...rows, ...chunk];
-    }
-  }, [fetchLedgerChunk]);
+  // The whole ledger arrives in one read; paging is local from here.
 
   const load = useCallback(async () => {
     setError("");
-    // A reload starts from the newest entry again. The flag keeps the cursor
-    // reader quiet until this first page has landed.
-    reloadingRef.current = true;
-    cursorRef.current = null;
-    endRef.current = false;
-    loadedCountRef.current = 0;
-    setLedgerEnd(false);
-    setLedgerCapped(false);
-    setLedger([]);
     try {
       const [me, ledgerPage, sessionPage, usage] = await Promise.all([
         fetchAccountMe(accessToken),
-        listAccountLedger(accessToken, LEDGER_CHUNK),
+        listAccountLedgerAll(accessToken),
         listAccountSessions(accessToken),
         fetchAccountUsage(accessToken),
       ]);
@@ -247,11 +225,7 @@ export function AccountPage({
         displayName: me.user.displayName?.trim() || current.displayName,
         email: me.user.email?.trim() || undefined,
       });
-      cursorRef.current = ledgerPage.nextBeforeId;
-      loadedCountRef.current = ledgerPage.items.length;
       const capped = ledgerPage.items.length >= MAX_LEDGER_ROWS;
-      endRef.current = ledgerPage.nextBeforeId === null || capped;
-      setLedgerEnd(endRef.current);
       setLedgerCapped(capped);
       setLedger(ledgerPage.items);
       setSessions(sessionPage.items);
@@ -261,10 +235,18 @@ export function AccountPage({
       setCredit({ balance: me.credit.balance, earned: me.credit.totalEarned });
       setCheckinSummary(me.checkins);
     } catch (reason) {
-      if (reason instanceof AccountApiError && reason.denied) onSignOutRef.current();
-      else setError(reason instanceof Error ? reason.message : TEXT.account.loadFailed);
-    } finally {
-      reloadingRef.current = false;
+      if (reason instanceof AccountApiError && reason.denied) {
+        // An access token lives 15 minutes. A page that was suspended can load
+        // with an expired one; refresh before treating the account as revoked.
+        const next = await recoverDeniedSession(accountRef.current, ensureFreshAccountSession);
+        if (next) {
+          onAccountChangeRef.current(next);
+          return;
+        }
+        onSignOutRef.current();
+      } else {
+        setError(reason instanceof Error ? reason.message : TEXT.account.loadFailed);
+      }
     }
   }, [accessToken]);
 
@@ -279,32 +261,27 @@ export function AccountPage({
   const balance = totals.available;
   const tokenEstimate = balance * 40_000;
   const today = chinaDay();
+  const yesterday = chinaDay(-1);
   const checkedInToday = checkinSummary
     ? checkinSummary.lastDate === today
     : ledger.some((row) => row.bizType === "CHECKIN" && chinaDate(row.createdAt) === today);
-  // Seven slots name the reward each accumulated day pays. Day one is the
+  // Seven slots name the reward each consecutive day pays. Day one is the
   // registration grant plus the first daily reward; the seventh adds 50.
-  // The count comes from the service when it offers one (older services do not),
-  // because the loaded ledger page is capped and a busy account pushes today's
-  // CHECKIN out of it.
-  const checkins = checkinSummary?.total ?? ledger.filter((row) => row.bizType === "CHECKIN").length;
-  const { doneDays, todaySlot, remaining } = rewardProgress(checkins, checkedInToday);
+  // The streak comes from the service when it offers one; a run that ended
+  // before yesterday is over, so the strip starts again at day one.
+  const ledgerCheckins = ledger.filter((row) => row.bizType === "CHECKIN").length;
+  const streak = stripStreak(checkinSummary, today, yesterday, ledgerCheckins);
+  const { doneDays, todaySlot, remaining } = rewardProgress(streak, checkedInToday);
 
   const filteredAll = useMemo(
     () => ledger.filter((row) => matchesFilter(row, filter)),
     [filter, ledger],
   );
 
-  // `pageCount` stays unknown until the cursor reaches the oldest entry, so the
-  // pager shows just the current page until the end is known.
-  const pageCount = ledgerEnd ? Math.max(1, Math.ceil(filteredAll.length / pageSize)) : undefined;
+  // Every row is already here, so the page count is known immediately.
+  const pageCount = Math.max(1, Math.ceil(filteredAll.length / pageSize));
   const pageRows = filteredAll.slice((page - 1) * pageSize, page * pageSize);
-  const hasNext = filteredAll.length > page * pageSize || !ledgerEnd;
-
-  // Fetch ahead whenever the window asks for rows not yet loaded.
-  useEffect(() => {
-    void ensureRows(page * pageSize + 1);
-  }, [ensureRows, filter, ledger.length, page, pageSize]);
+  const hasNext = filteredAll.length > page * pageSize;
 
   // A filter change starts a new list, and a shorter ledger pulls the reader
   // back to a page that exists.
@@ -312,12 +289,12 @@ export function AccountPage({
     setPage(1);
   }, [filter]);
   useEffect(() => {
-    if (pageCount !== undefined && page > pageCount) setPage(pageCount);
+    if (page > pageCount) setPage(pageCount);
   }, [page, pageCount]);
 
   const goToPage = (target: number) => {
     const next = Math.max(1, Math.floor(target));
-    setPage(pageCount === undefined ? next : Math.min(next, pageCount));
+    setPage(Math.min(next, pageCount));
   };
   const jumpToPage = () => {
     const target = Number(jump);
@@ -531,7 +508,9 @@ export function AccountPage({
               {TEXT.account.perPage}
               <select
                 onChange={(event) => {
-                  setPageSize(Number(event.target.value));
+                  const size = Number(event.target.value);
+                  setPageSize(size);
+                  storePageSize(size);
                   setPage(1);
                 }}
                 value={pageSize}
@@ -541,7 +520,7 @@ export function AccountPage({
               {TEXT.account.perPageUnit}
             </label>
             <span className="account-page-status">
-              {pageCount === undefined ? TEXT.account.pageCurrent(page) : TEXT.account.pageOf(page, pageCount)}
+              {TEXT.account.pageOf(page, pageCount)}
             </span>
             <div className="account-page-nav">
               <button disabled={page <= 1} onClick={() => goToPage(page - 1)} type="button">{TEXT.account.prevPage}</button>
@@ -596,7 +575,72 @@ export function AccountPage({
  * action that changes that. The workspace stays behind it — a custom-model
  * workspace keeps working without an account, and signing in can wait.
  */
-export function SignedOutAccount({ pending = false, onClose }: { pending?: boolean; onClose?: () => void }) {
+export function SignedOutAccount({ pending = false, onClose, onBrowserSignIn, onSignedIn }: {
+  pending?: boolean;
+  onClose?: () => void;
+  /** Exchange a ticket from the system-browser sign-in. Rejects on failure. */
+  onBrowserSignIn: (ticket: string) => Promise<{ session: UserSession; localToken: string }>;
+  /** Adopt the settled session: the panel swaps straight to the account details.
+   *  The install-time config page is the only place that stops on a success
+   *  summary — here the panel is already the account surface. Awaited, so the
+   *  pending state lasts until the session is really adopted. */
+  onSignedIn: (session: UserSession, localToken: string) => void | Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  /** True once the ticket is being exchanged: the browser leg has finished, so
+   *  there is nothing left for the reader to cancel. */
+  const [exchanging, setExchanging] = useState(false);
+  const flow = useRef<BrowserSignInFlow | null>(null);
+  // Leaving the panel abandons a browser sign-in that has not called back yet.
+  useEffect(() => () => { flow.current?.cancel(); }, []);
+
+  async function startSignIn(): Promise<void> {
+    if (!accountsConfigured()) return;
+    setFailed(false);
+    if (!browserSignInAvailable()) {
+      // Plain browser (web build, SPA dev server): keep the same-window
+      // redirect that the app settles from `?account=1` and the fragment.
+      window.location.assign(huaweiSignInUrl(`${window.location.origin}/?account=1`));
+      return;
+    }
+    setBusy(true);
+    const current = startBrowserSignIn((callbackUrl) => huaweiSignInUrl(callbackUrl));
+    flow.current = current;
+    const result = await current.result;
+    flow.current = null;
+    if (result === null) {
+      setBusy(false);
+      return;
+    }
+    if (!result.ticket) {
+      setBusy(false);
+      setFailed(true);
+      return;
+    }
+    setExchanging(true);
+    try {
+      const settled = await onBrowserSignIn(result.ticket);
+      await onSignedIn(settled.session, settled.localToken);
+    } catch {
+      setFailed(true);
+    } finally {
+      setExchanging(false);
+      setBusy(false);
+    }
+  }
+
+  const waiting = pending || busy;
+
+  /** Abandon a system-browser sign-in that has not called back yet: the panel
+   *  returns to its signed-out state, which still offers both ways forward. */
+  function cancelSignIn(): void {
+    flow.current?.cancel();
+    flow.current = null;
+    setBusy(false);
+    setFailed(false);
+  }
+
   return (
     <div className="account-page">
       {onClose ? (
@@ -623,23 +667,40 @@ export function SignedOutAccount({ pending = false, onClose }: { pending?: boole
               <path d="M5.5 19.2c.9-3 3.4-4.7 6.5-4.7s5.6 1.7 6.5 4.7" />
             </svg>
           </span>
-          {pending ? (
-            // The HUAWEI callback is being exchanged: this panel is where the
-            // sign-in started, so it is also where the wait belongs.
-            <p className="account-signin-pending">
-              <span className="login-spinner" aria-hidden="true" />
-              {TEXT.login.verifying}
-            </p>
-          ) : (
+          {waiting ? (
+            // The HUAWEI sign-in is in flight: the browser is open, or the
+            // callback is being exchanged.
+            <>
+              <p className="account-signin-pending">
+                <span className="login-spinner" aria-hidden="true" />
+                {TEXT.login.verifying}
+              </p>
+              {busy && !exchanging ? (
+                <button className="account-secondary" onClick={cancelSignIn} type="button">
+                  {TEXT.login.cancelSignIn}
+                </button>
+              ) : null}
+            </>
+          ) : failed ? (
+            <div className="account-signin-failed">
+              <p className="account-signin-notice" role="status">{TEXT.login.browserFailed}</p>
+              <button className="login-huawei-button account-signin" onClick={() => void startSignIn()} type="button">
+                <span className="login-huawei-mark" aria-hidden="true">ID</span>{TEXT.login.retry}
+              </button>
+            </div>
+          ) : accountsConfigured() ? (
             <button
               className="login-huawei-button account-signin"
-              // `?account=1` is how the panel survives the full-page redirect:
-              // the shell reads it back and reopens these details after signing in.
-              onClick={() => window.location.assign(huaweiSignInUrl(`${window.location.origin}/?account=1`))}
+              onClick={() => void startSignIn()}
               type="button"
             >
               <span className="login-huawei-mark" aria-hidden="true">ID</span>{TEXT.login.huaweiButton}
             </button>
+          ) : (
+            // No account-service base in this build: the panel says so instead of
+            // navigating to a path this app's own static host would answer with
+            // the SPA, which reloads the workspace with nothing to show for it.
+            <p className="account-signin-notice" role="status">{TEXT.login.accountServiceMissing}</p>
           )}
         </div>
       </div>

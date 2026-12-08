@@ -23,6 +23,7 @@ import type {
   Session,
   SessionArtifactOutput,
   SessionDetail,
+  SessionExecutionRun,
   SessionListState,
   SessionRun,
   Subagent,
@@ -165,6 +166,21 @@ export function cancelRun(client: ApiClient, sessionId: string, runId: string): 
   );
 }
 
+/** The queue card's drag-to-reorder: send the complete ordering of the
+ *  still-queued runs and the server rewrites their `queueOrder` under the
+ *  same barrier that assigns it on insert. Returns the queued runs in their
+ *  new order, which is what the card re-renders from. */
+export function reorderSessionRunQueue(
+  client: ApiClient,
+  sessionId: string,
+  orderedRunIds: string[],
+): Promise<SessionRun[]> {
+  return client.request<SessionRun[]>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/queue-order`,
+    { method: "PUT", body: JSON.stringify({ orderedRunIds }) },
+  );
+}
+
 /**
  * Stop whichever run is active. Cancelling is not optional UI: a browser that
  * disconnects does not cancel its run, so closing the tab or reloading leaves
@@ -193,6 +209,39 @@ export function listArtifactOutputs(
 ): Promise<SessionArtifactOutput[]> {
   return client.request<SessionArtifactOutput[]>(
     `/api/sessions/${encodeURIComponent(sessionId)}/artifact-outputs`,
+  );
+}
+
+/**
+ * The code and shell executions recorded for a Session: what ran, and which
+ * workspace files each one created or modified. A run that never reached
+ * `declare_artifact` still leaves this record, which is what lets the transcript
+ * say what a turn wrote without asking the model to.
+ */
+export function listExecutionRuns(client: ApiClient, sessionId: string): Promise<SessionExecutionRun[]> {
+  return client.request<SessionExecutionRun[]>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/execution-runs`,
+  );
+}
+
+/**
+ * Publish one existing workspace file as an Artifact.
+ *
+ * The model declares artifacts with `declare_artifact`, which a cancelled or
+ * failed run never reaches. The reader picks the file instead, and `runId` is
+ * the run whose notice listed it. The service resolves the version's `turnId`
+ * from the file's newest recorded producer when that names a Session run, and
+ * falls back to `runId` only when it does not; either way the version is what
+ * `artifact-outputs` lists.
+ */
+export function publishWorkspaceArtifact(
+  client: ApiClient,
+  sessionId: string,
+  input: { path: string; runId: string },
+): Promise<{ artifact: ScientificArtifact; version: ScientificArtifactVersion }> {
+  return client.request(
+    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/artifacts`,
+    { body: JSON.stringify(input), method: "POST" },
   );
 }
 

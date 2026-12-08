@@ -20,7 +20,8 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import type { Attachment } from "../src/app/attachments.js";
-import { TEXT } from "../src/text.js";
+import { setLanguage, TEXT } from "../src/text.js";
+import { EN } from "../src/text/en.js";
 import { Composer, ExpertFlyout, ModelMenu, PermissionFlyout, SessionSettingsMenu } from "../src/views/Composer.js";
 import { filterExperts } from "../src/views/expert-catalog.js";
 import { modelBrand } from "../src/views/model-brand.js";
@@ -80,6 +81,52 @@ function render(
       uploading={options.uploading ?? false}
     />,
   );
+}
+
+/** A mounted composer with the minimum the handler tests need; individual
+ *  cases override the parts they are about. */
+function composerElement(overrides: Partial<React.ComponentProps<typeof Composer>> = {}) {
+  return (
+    <Composer
+      attachments={[]}
+      models={[{ id: "m1", name: "测试模型" } as never]}
+      onApprovalMode={() => {}}
+      onClearAttachments={() => {}}
+      onCreateProject={() => {}}
+      onOpenSettings={() => {}}
+      onRemoveAttachment={() => {}}
+      onRetryAttachment={() => {}}
+      onSelectModel={() => {}}
+      onSelectProject={() => {}}
+      onSend={() => {}}
+      onStop={() => {}}
+      onUpload={() => {}}
+      projects={[]}
+      running={false}
+      selectedModelId="m1"
+      surfaceKey="s1"
+      uploading={false}
+      {...overrides}
+    />
+  );
+}
+
+/** The part of a paste event the handler reads: the clipboard entries and the
+ *  plain text beside them, plus whether the browser's own paste was stopped. */
+function pasteEvent(items: unknown[], text: string) {
+  const event = {
+    clipboardData: {
+      getData: (type: string) => (type === "text/plain" ? text : ""),
+      items,
+    },
+    preventDefault: () => { event.prevented += 1; },
+    prevented: 0,
+  };
+  return event;
+}
+
+function imageItem(name: string, type = "image/png") {
+  return { getAsFile: () => new File(["x"], name, { type }), kind: "file", type };
 }
 
 /** 会话设置's rows are rendered directly, since the menu they belong to is
@@ -177,13 +224,13 @@ test("会话设置 carries the way into program evolution above its own settings
 
 test("会话设置 carries the idea-tree entry under 程序演进实验", () => {
   const markup = settingsMenu(true, true);
-  assert.match(markup, />idea-tree</);
+  assert.match(markup, />研究思路树</);
   // It sits below the evolve entry and above the expert row, the order the
   // handoff gives the menu.
-  assert.ok(markup.indexOf("程序演进实验") < markup.indexOf("idea-tree"));
-  assert.ok(markup.indexOf("idea-tree") < markup.indexOf(">专家<"));
+  assert.ok(markup.indexOf("程序演进实验") < markup.indexOf("研究思路树"));
+  assert.ok(markup.indexOf("研究思路树") < markup.indexOf(">专家<"));
   // A settings menu that cannot open the card does not offer the row.
-  assert.doesNotMatch(settingsMenu(true), /idea-tree/);
+  assert.doesNotMatch(settingsMenu(true), /研究思路树/);
 });
 
 test("会话设置 can ask for a review now, and the same row stops one under way", async () => {
@@ -293,6 +340,43 @@ test("a permission option says on screen what it allows", () => {
   assert.match(markup, /aria-describedby="session-permission-full-desc"/);
   // The mode in force is the one marked.
   assert.equal(markup.split("is-selected").length - 1, 1);
+  // Idle: no running-turn note, so the flyout is not longer than its choices.
+  assert.doesNotMatch(markup, /session-flyout-note/u);
+});
+
+test("opening the mode switch mid-run says when the change lands", () => {
+  const markup = renderToStaticMarkup(
+    <PermissionFlyout mode="ask_for_dangerous" onApprovalMode={() => {}} onClose={() => {}} running />,
+  );
+  // The note promises exactly what the server does: the switch stops the
+  // session's kernels and shell sessions, and only a request the new policy
+  // covers is settled (a direct-on-machine request still asks separately).
+  assert.match(
+    markup,
+    /class="session-flyout-note">本轮仍在运行：切换影响后续工具调用，并会停掉本会话的科研内核与 Shell 会话（其中的内存状态会丢失；正在执行的工具会先跑完，切换随后生效）；仅结算新策略覆盖的批准，本机直接执行仍需单独确认；只放行当前请求请用「仅允许一次」。/u,
+  );
+});
+
+test("the mid-run note is English in the English interface", () => {
+  // The note is a sentence, not a key: the English interface has to get the
+  // copy from en.ts. The language is module state, so the test puts it back for
+  // whatever runs next.
+  setLanguage("en");
+  try {
+    const markup = renderToStaticMarkup(
+      <PermissionFlyout mode="ask_for_dangerous" onApprovalMode={() => {}} onClose={() => {}} running />,
+    );
+    // React escapes the apostrophes in "session's" as &#x27;, so the sentence is
+    // compared in the form it reaches the document.
+    const expected = EN.composer.permissionRunningHint.replace(/'/gu, "&#x27;");
+    assert.ok(
+      markup.includes(`class="session-flyout-note">${expected}<`),
+      "the English flyout note is the English sentence from en.ts",
+    );
+    assert.doesNotMatch(markup, /本轮仍在运行/u, "the English interface does not print the Chinese note");
+  } finally {
+    setLanguage("zh-CN");
+  }
 });
 
 /** Two experts, enough to tell a catalog from a list of fixed choices. */
@@ -350,6 +434,29 @@ test("a disabled bound expert stays named with a truthful session hint", () => {
   assert.ok(flyout.includes(`literature-searcher · ${TEXT.composer.expertsDisabled}`));
 });
 
+test("a binding whose row the catalog cannot show is never drawn as 无", () => {
+  // The catalog is still loading, or the row was just disabled and the read has
+  // not landed: the Session holds an id, so the row must say it is bound (and
+  // unavailable), not that it is unbound. This is the shape the Windows run
+  // reported after a reload (#binding-visibility).
+  const markup = renderToStaticMarkup(
+    <SessionSettingsMenu experts={[]} onClose={() => {}} selectedSpecialistId="e2" />,
+  );
+  assert.doesNotMatch(markup, />无</);
+  assert.ok(markup.includes(TEXT.composer.expertsBoundUnavailable));
+  assert.ok(markup.includes(TEXT.composer.boundExpertUnavailableHint));
+  // No hint is attached to the unbound case: the row is not claiming a binding
+  // was lost, it is saying the existing one cannot be read.
+  assert.doesNotMatch(markup, /为此对话绑定一位个人专家。/);
+});
+
+test("an unbound session still says 无 with the invitation hint", () => {
+  const markup = renderToStaticMarkup(<SessionSettingsMenu experts={EXPERTS} onClose={() => {}} />);
+  assert.match(markup, />无</);
+  assert.ok(markup.includes(TEXT.composer.expertsHint));
+  assert.ok(!markup.includes(TEXT.composer.expertsBoundUnavailable));
+});
+
 test("the search matches names, not words inside a description", () => {
   const experts = [
     { description: "Screens candidates", id: "a", name: "assessment-screener" },
@@ -387,12 +494,16 @@ test("the 专家 row is named by its label and value, and its hint is attached",
   assert.doesNotMatch(markup, /role="tooltip"/);
 });
 
-test("permission cannot be switched mid-run", () => {
-  // The footer control is the only door now, so it is the one that has to lock:
-  // a policy change mid-run would land on a turn already running under the old
-  // one.
-  const markup = render(true);
-  assert.match(markup, /<button[^>]*class="composer-permission[^"]*"[^>]*disabled=""/);
+test("the permission mode can be switched mid-run and says it affects later calls", () => {
+  // The server switches the session's policy while a run is active and settles
+  // the request the turn is blocked on (#1330). The footer control is the only
+  // door, so it must stay open — with a title that scopes the change to the
+  // tool calls still to come rather than claiming the run cannot be re-scoped.
+  const markup = render(true, { approvalMode: "ask_for_dangerous" });
+  const trigger = markup.match(/<button[^>]*class="composer-permission[^"]*"[^>]*>/u)?.[0];
+  assert.ok(trigger !== undefined, "the permission control is drawn while running");
+  assert.doesNotMatch(trigger, /disabled=""/, "the run no longer locks the control");
+  assert.match(trigger, /title="权限模式（本轮进行中，更改会影响后续工具调用）"/u);
 });
 
 test("the landing arrangement carries the project and the approval mode under the card", () => {
@@ -778,6 +889,75 @@ test("a send that answers false keeps the draft, and the same send then goes out
   }
 });
 
+test("a send preparing the account session keeps the draft and blocks a second press", async () => {
+  // The desktop refreshes a due account session before a credits-model send.
+  // While that wait runs the draft has to stay visible and the press has to be
+  // taken already, or it reads as "gone, not sent" and invites a duplicate.
+  const attempts: string[] = [];
+  let release: ((sent: boolean) => void) | undefined;
+  const pending = new Promise<boolean>((resolve) => { release = resolve; });
+  let view: ReturnType<typeof create> | undefined;
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = { addEventListener() {}, removeEventListener() {} };
+  await act(async () => {
+    view = create(
+      <Composer
+        surfaceKey="s1"
+        attachments={[]}
+        models={[{ id: "m1", name: "测试模型" } as never]}
+        onApprovalMode={() => {}}
+        onClearAttachments={() => {}}
+        onCreateProject={() => {}}
+        onOpenSettings={() => {}}
+        onRemoveAttachment={() => {}}
+        onRetryAttachment={() => {}}
+        onSelectModel={() => {}}
+        onSelectProject={() => {}}
+        onSend={(content) => { attempts.push(content); return pending; }}
+        onStop={() => {}}
+        onUpload={() => {}}
+        projects={[]}
+        selectedModelId="m1"
+        uploading={false}
+      />,
+    );
+  });
+  assert.ok(view);
+  try {
+    const textarea = view.root.findByType("textarea");
+    const onChange = textarea.props.onChange as ((event: { target: { value: string } }) => void) | undefined;
+    await act(async () => { onChange?.({ target: { value: "准备发送的消息" } }); });
+
+    const send = view.root.findAllByType("button")
+      .find((node) => node.props["aria-label"] === TEXT.composer.send);
+    assert.ok(send, "the send button is drawn");
+    const onClick = send.props.onClick as (() => void) | undefined;
+
+    await act(async () => { onClick?.(); });
+    assert.deepEqual(attempts, ["准备发送的消息"], "the send was attempted once");
+
+    const waiting = view.root.findAllByType("button")
+      .find((node) => node.props["aria-label"] === TEXT.composer.send);
+    assert.ok(waiting, "the send button is still drawn");
+    assert.equal(textarea.props.value, "准备发送的消息", "the draft stays while the session is prepared");
+    assert.equal(textarea.props.disabled, true, "the input waits with the draft");
+    assert.equal(waiting.props.disabled, true, "a second press cannot start a second send");
+
+    const waitingClick = waiting.props.onClick as (() => void) | undefined;
+    await act(async () => { waitingClick?.(); });
+    assert.deepEqual(attempts, ["准备发送的消息"], "the waiting press is not duplicated");
+
+    assert.ok(release);
+    await act(async () => { release(true); await pending; });
+    assert.equal(textarea.props.value, "", "the draft clears once the send starts");
+    assert.equal(textarea.props.disabled, false);
+  } finally {
+    await act(async () => { view?.unmount(); });
+    if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = originalDocument;
+  }
+});
+
 test("the idea-tree row hands the composer draft to the parameters card", async () => {
   // The card's token carries the objective, and `create_idea_research` needs
   // one, so a sentence the reader already wrote is handed to the card instead of
@@ -988,5 +1168,112 @@ test("a seed belongs to the session that created it, not to the one opened next"
   } finally {
     if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
     else (globalThis as { document?: unknown }).document = originalDocument;
+  }
+});
+
+test("a pasted image joins the attachment route, and its empty default insertion is stopped", async () => {
+  const uploaded: File[][] = [];
+  let view;
+  await act(async () => {
+    view = create(composerElement({ onUpload: (files) => { uploaded.push(files); } }));
+  });
+  try {
+    const area = view.root.findByProps({ id: "composer-textarea" });
+    const event = pasteEvent([imageItem("shot.png")], "");
+    await act(async () => {
+      (area.props.onPaste as (given: unknown) => void)(event);
+    });
+    assert.equal(uploaded.length, 1, "the paste reaches the same upload path as the plus");
+    assert.deepEqual(uploaded[0].map((file) => file.name), ["shot.png"]);
+    // Chrome inserts nothing for an image-only clipboard; stopping the default
+    // keeps the browser from trying.
+    assert.equal(event.prevented, 1);
+  } finally {
+    await act(async () => { view.unmount(); });
+  }
+});
+
+test("pasting text stays a text paste: no attachment and no preventDefault", async () => {
+  const uploaded: File[][] = [];
+  let view;
+  await act(async () => {
+    view = create(composerElement({ onUpload: (files) => { uploaded.push(files); } }));
+  });
+  try {
+    const area = view.root.findByProps({ id: "composer-textarea" });
+    const event = pasteEvent([{ getAsFile: () => null, kind: "string", type: "text/plain" }], "一段文字");
+    await act(async () => {
+      (area.props.onPaste as (given: unknown) => void)(event);
+    });
+    assert.deepEqual(uploaded, []);
+    assert.equal(event.prevented, 0, "the browser's own text insertion stays untouched");
+  } finally {
+    await act(async () => { view.unmount(); });
+  }
+});
+
+test("a clipboard carrying text and an image uploads the image and still inserts the text", async () => {
+  const uploaded: File[][] = [];
+  let view;
+  await act(async () => {
+    view = create(composerElement({ onUpload: (files) => { uploaded.push(files); } }));
+  });
+  try {
+    const area = view.root.findByProps({ id: "composer-textarea" });
+    const event = pasteEvent(
+      [{ getAsFile: () => null, kind: "string", type: "text/plain" }, imageItem("chart.png")],
+      "看这张图",
+    );
+    await act(async () => {
+      (area.props.onPaste as (given: unknown) => void)(event);
+    });
+    assert.deepEqual(uploaded.map((files) => files.map((file) => file.name)), [["chart.png"]]);
+    // Both halves of the clipboard land: stopping the default here would drop
+    // the sentence the user also copied.
+    assert.equal(event.prevented, 0);
+  } finally {
+    await act(async () => { view.unmount(); });
+  }
+});
+
+// F35/F37: an `onlyIfEmpty` seed that finds the field already holding text is
+// refused — and the refusal is reported, never silent: the shell owns the
+// sentence the seed carried, and without the callback it would vanish with
+// the dropped seed. The callback carries the sentence so the shell can put
+// it back through its own restore path.
+test("an onlyIfEmpty seed refused by existing text reports the seed it dropped", async () => {
+  const refusals: { command?: string; origin?: "queue-recall"; text: string }[] = [];
+  const element = (seededCommand?: { nonce: number; onlyIfEmpty?: boolean; origin?: "queue-recall"; owner: string; text: string }) => composerElement({
+    onSeedRefused: (refused) => { refusals.push(refused); },
+    seededCommand,
+  });
+  let view;
+  await act(async () => { view = create(element()); });
+  try {
+    const area = view.root.findByProps({ id: "composer-textarea" });
+    // The reader's own words win the field first — the same-tick keystroke
+    // the shell's report cannot outrun.
+    await act(async () => {
+      await area.props.onChange({ target: { value: "读者正在写的句子" } });
+    });
+    assert.equal(area.props.value, "读者正在写的句子", "the reader's words are in the field");
+    // The seed arrives after the keystrokes, as the recall's window does.
+    await act(async () => {
+      view.update(element({ nonce: 1, onlyIfEmpty: true, origin: "queue-recall", owner: "s1", text: "取回的排队句子" }));
+    });
+    assert.equal(view.root.findByProps({ id: "composer-textarea" }).props.value, "读者正在写的句子",
+      "the refused seed did not replace the reader's words");
+    assert.deepEqual(refusals.map((entry) => entry.text), ["取回的排队句子"],
+      "the refusal carries the seed's sentence for the shell to restore (F37)");
+    assert.equal(refusals[0]!.command, undefined, "a sentence-only seed refuses without a token");
+    // The refusal travels whole (F41): `origin` is how the shell tells the
+    // queue's own recall — whose sentence it will restore — from a skipped
+    // send's back-fill, whose sentence belongs where it was written. A
+    // composer that drops the field loses the gate's input, and the recall's
+    // sentence is dropped a second time in the same tick.
+    assert.equal(refusals[0]!.origin, "queue-recall",
+      "the refusal carries the seed's origin for the shell's gate (F41)");
+  } finally {
+    await act(async () => { view.unmount(); });
   }
 });

@@ -98,23 +98,56 @@ export const DEFAULT_WEB_SETTINGS: WebSettings = {
  * - `ddgsBackend` has no successor: the aggregation tries every enabled engine,
  *   so there is nothing left to pick between.
  */
+/**
+ * Free-search engines we shipped and later withdrew. A stored record keeps the
+ * dead key forever, and the strict validator rejects the whole record on it —
+ * which is how one stale engine name took the session store, and therefore
+ * every API route, down on an otherwise healthy install (field: `keenable`
+ * shipped in de72646e, was withdrawn, and its flag stayed in the saved record;
+ * session_store.load() threw, the ready chain failed, every route answered 503).
+ *
+ * Only names on THIS list are dropped on read. A name we never shipped still
+ * fails validation, so a client writing a typo gets a 400 instead of having
+ * its selection silently discarded.
+ */
+export const RETIRED_FREE_SEARCH_ENGINES: readonly string[] = ["keenable"];
+
 export function migrateLegacyWebSettings(stored: Record<string, unknown>): Record<string, unknown> {
   const hasLegacy = "searchProvider" in stored || "ddgsBackend" in stored
     || "searchFallbackProvider" in stored;
-  if (!hasLegacy) return stored;
+  // Drop the retired engine flags before validation: the record self-heals,
+  // and grading stays strict for names that were never ours.
+  const free = typeof stored.freeSearchEngines === "object"
+    && stored.freeSearchEngines !== null
+    && !Array.isArray(stored.freeSearchEngines)
+    ? stored.freeSearchEngines as Record<string, unknown>
+    : undefined;
+  const retiredPresent = free
+    ? Object.keys(free).filter((key) => RETIRED_FREE_SEARCH_ENGINES.includes(key))
+    : [];
+  const sanitized = retiredPresent.length > 0
+    ? {
+        ...stored,
+        freeSearchEngines: Object.fromEntries(
+          Object.entries(free as Record<string, unknown>).filter(([key]) =>
+            !RETIRED_FREE_SEARCH_ENGINES.includes(key)),
+        ),
+      }
+    : stored;
+  if (!hasLegacy) return sanitized;
 
-  const { ddgsBackend: _ddgsBackend, searchFallbackProvider, searchProvider, ...rest } = stored;
+  const { ddgsBackend: _ddgsBackend, searchFallbackProvider, searchProvider, ...rest } = sanitized;
   const paid = typeof searchProvider === "string"
     && (PAID_SEARCH_ORDER as readonly string[]).includes(searchProvider)
     ? [searchProvider as PaidSearchProvider]
     : [];
   const freeReachable = searchProvider === "ddgs" || searchFallbackProvider === "ddgs";
-  const free = Object.fromEntries(
+  const freeSelection = Object.fromEntries(
     FREE_SEARCH_ORDER.map((engine) => [engine, freeReachable]),
   ) as Record<FreeSearchEngine, boolean>;
   return {
     ...rest,
-    freeSearchEngines: rest.freeSearchEngines ?? free,
+    freeSearchEngines: rest.freeSearchEngines ?? freeSelection,
     paidSearchProviders: rest.paidSearchProviders ?? paid,
   };
 }
@@ -126,8 +159,14 @@ export interface UpdateWebSettingsRequest extends Partial<WebSettings> {
 
 export interface WebSettingsDetails extends WebSettings {
   providers: WebProviderState[];
-  /** Which backend the settings apply to; absent means the built-in one. */
+  /** Which implementation runs agent turns: the executor, not the Web implementation. */
   backend?: WebBackend;
+  /**
+   * Which implementation answers Web search and fetch: `native` whenever the product Web tools are the ones that
+   * run, including under JiuwenSwarm with `SCIENCE_AGENT_JIUWENSWARM_WEB_TOOLS=ours`. The Web settings page uses
+   * this to choose its matrix; `backend` stays the executor signal for skills and language.
+   */
+  webBackend?: WebBackend;
 }
 
 export type WebOperation = "search" | "fetch";

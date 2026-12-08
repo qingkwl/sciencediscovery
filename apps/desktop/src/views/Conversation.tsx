@@ -24,6 +24,7 @@ import { LegacyConnectorConfigurationCard } from "./LegacyConnectorConfiguration
 import { cancelRun } from "../api/sessions.js";
 import { ApiRequestError } from "../api/client.js";
 
+import { evolveCommandDisplayText } from "../evolve/command.js";
 import type { PendingMessage } from "../app/use-workspace.js";
 import type { ToolDetail } from "../app/tool-io.js";
 import type { ApiClient } from "../api/client.js";
@@ -31,6 +32,7 @@ import type {
   ArtifactReviewRun,
   ChatMessage,
   ComposerReference,
+  ExecutionRun,
   PermissionDecision,
   PermissionRequest,
   RuntimeNotice,
@@ -44,12 +46,15 @@ import { allSubagents } from "../run-stream/model.js";
 import { TEXT } from "../text.js";
 import { coalesceTimeoutNotices } from "../run-failure.js";
 import { RunFailureCard } from "./RunFailureCard.js";
+import { retryAnchorContent } from "./retry-prompt.js";
 import { AnswerBlock, AssistantAvatar, AssistantTurns } from "./AssistantTurn.js";
+import { CopyButton } from "./CopyButton.js";
 import { UploadCards } from "./UploadCards.js";
 import { useTurnUsage } from "../app/use-turn-usage.js";
 import { TurnUsage } from "./TurnUsage.js";
 import { placeUploads, type UploadedFile } from "./uploads.js";
 import { turnArtifactsByRun, turnLineage, type TurnArtifact } from "../app/turn-artifacts.js";
+import { turnFilesByRun } from "../app/turn-files.js";
 import { ReviewCard } from "./reviewer/ReviewCard.js";
 
 import { desktopConfigurationPresentation } from "../app/configuration-presentation.js";
@@ -76,9 +81,27 @@ interface Props {
   /** Show one of a turn's artifacts in the right panel, at the version its card
    *  names. The strip is a door into the panel, not the dialog. */
   onPreviewArtifact?: (row: TurnArtifact) => void;
+  /** Re-send one message through the composer's own send path — the failure
+   *  card's 重试 (#1844). Absent where the transcript has no writer, such as an
+   *  imported read-only snapshot. */
+  onRetryMessage?: (content: string) => void;
+  /** Why a retry cannot start right now — a run in flight, a read-only
+   *  transcript, no model. The control carries it as its explanation. */
+  retryBlockedReason?: string;
+  /** Publish one file a stopped run's notice listed. The run id is the notice's
+   *  turn, not a claim of authorship: the service records the producer it
+   *  already has. Absent in a read-only transcript, where the notice lists
+   *  files but cannot write. */
+  onPublishArtifact?: (path: string, runId: string) => Promise<unknown>;
   /** Every artifact version this Session holds; each turn's strip is selected
    *  from it by run id (#1252). The right panel reads the same list. */
   outputs?: readonly SessionArtifactOutput[];
+  /** The open session's recorded executions. Each turn's file list — the files
+   *  it wrote that no declared artifact stands for — is selected from them by
+   *  run id (#1797). */
+  executionRuns?: readonly ExecutionRun[];
+  /** Open a workspace file in the right panel, from a turn's file list. */
+  onOpenWorkspaceFile?: (path: string) => void;
   /** Opens the memory card behind a `[alias]` chip in an answer. The report
    *  preview and the conversation point at the same card. */
   onReferenceClick?: (reference: ComposerReference, sessionId?: string) => void;
@@ -112,6 +135,7 @@ interface Props {
 }
 
 const NO_OUTPUTS: readonly SessionArtifactOutput[] = [];
+const NO_EXECUTIONS: readonly ExecutionRun[] = [];
 
 const EMPTY_CONFIGURATION: ReturnType<typeof useConfigurationRequests> = {
   requests: [], legacyRequests: [], loading: false, error: false,
@@ -182,24 +206,27 @@ function InterruptionNotice({ notice, runId }: { notice: RuntimeNotice; runId: s
  * side is the role, and a label saying 你 over every question was furniture.
  *
  * Files sent with the question sit above the bubble, in the same column, so
- * the two read as one turn. A turn with no files keeps the bubble as the
- * row's only child — an empty wrapper around it changes nothing on screen,
- * and this markup is what every transcript assertion in the suite reads.
+ * the two read as one turn. The copy action sits below the bubble, in flow and
+ * always visible: it can be tabbed to, needs no hover, and never covers or
+ * reflows the prompt it copies. Every turn owns the same column whether or not
+ * it carries files, so the bare prompt is wrapped too.
  */
-function UserRow({ content, files }: { content: string; files?: readonly UploadedFile[] }) {
-  const bubble = (
-    <div className="body">
-      <div className="text">{content}</div>
-    </div>
-  );
-  if (files === undefined || files.length === 0) {
-    return <div className="message user">{bubble}</div>;
-  }
+export function UserRow({ content, files }: { content: string; files?: readonly UploadedFile[] }) {
+  // A `/evolve-design` message carries the flags the setup dialog collected.
+  // They are the agent's input, not the reader's words: the row prints the
+  // command with the flags that describe the design, minus the acceptance
+  // switch; the message itself is untouched.
+  const shown = evolveCommandDisplayText(content);
   return (
     <div className="message user">
       <div className="user-turn">
-        <UploadCards files={files} />
-        {bubble}
+        {files === undefined || files.length === 0 ? null : <UploadCards files={files} />}
+        <div className="body">
+          <div className="text">{shown}</div>
+        </div>
+        <div className="answer-tools user-answer-tools">
+          <CopyButton content={shown} label={TEXT.conversation.copyPrompt} />
+        </div>
       </div>
     </div>
   );
@@ -293,6 +320,44 @@ function useAfter(flag: boolean, delayMs: number): boolean {
   return flag && elapsed;
 }
 
+/** The tool-call prefix the window mints for a review the reader started. It
+ *  is not a run's tool call, so the running turn does not hold its card back. */
+const MANUAL_REVIEW_PREFIX = "manual-review:";
+
+/** One persisted message and the position it held in stored order — what
+ *  `answeredAfter` is keyed by, so it survives being drawn somewhere else. */
+interface PlacedMessage {
+  index: number;
+  message: ChatMessage;
+}
+
+/**
+ * Put each review checkpoint at the end of the turn whose artifacts it read.
+ *
+ * A checkpoint message is written when the review starts, mid-turn, and the
+ * run's answer is only written when the run ends — so stored order would draw
+ * the card above the thinking and tool calls it reviews, directly under the
+ * question it is not answering. The card is the verdict on what the turn
+ * produced, so it belongs after that turn's answer. A turn is the messages
+ * between two of the reader's own: checkpoints are held back to the boundary
+ * before the next question, keep their own order, and a checkpoint that
+ * precedes the first question stays at the head of the transcript.
+ */
+function placeCheckpoints(messages: readonly ChatMessage[]): PlacedMessage[] {
+  const placed: PlacedMessage[] = [];
+  const held: PlacedMessage[] = [];
+  for (const [index, message] of messages.entries()) {
+    if (message.role === "user" && held.length > 0) {
+      placed.push(...held);
+      held.length = 0;
+    }
+    if (message.kind === "reviewer_checkpoint") held.push({ index, message });
+    else placed.push({ index, message });
+  }
+  placed.push(...held);
+  return placed;
+}
+
 /**
  * The transcript.
  *
@@ -304,6 +369,9 @@ function useAfter(flag: boolean, delayMs: number): boolean {
  * what brings its thinking and its tool calls back after a reload without
  * printing the answer twice. A session that took several turns has one replay
  * per turn, and the run still streaming has none yet, so it goes at the end.
+ *
+ * Review checkpoint messages are written mid-turn, before the answer they
+ * belong after; `placeCheckpoints` is what draws them at the turn's end.
  */
 export function Conversation({
   onOpenConfigurationSettings,
@@ -319,8 +387,13 @@ export function Conversation({
   onOpenTool,
   onOpenArtifactPanel,
   onPreviewArtifact,
+  onPublishArtifact,
+  onRetryMessage,
+  retryBlockedReason,
   onReferenceClick,
   outputs,
+  executionRuns,
+  onOpenWorkspaceFile,
   pending,
   reviews = [],
   reviewerActive,
@@ -421,6 +494,30 @@ export function Conversation({
     return byToolCall;
   }, [reviews]);
   const { following, replacing, trailing } = placeReplays(failures.replays, messages);
+  /**
+   * A retry is the same message sent again, so it needs the text of the user
+   * message the run started from (#1844). A replay names that message, so the
+   * text is read once here instead of being recovered per card. A run whose
+   * anchor is no longer in the transcript gets no retry: sending a guess would
+   * be a different message.
+   */
+  const promptByRunId = new Map<string, string>();
+  for (const replay of failures.replays) {
+    const content = retryAnchorContent(replay, messages);
+    if (content !== undefined) promptByRunId.set(replay.runId, content);
+  }
+  const retryFor = (runId: string | undefined, fallback?: string): (() => void) | undefined => {
+    if (onRetryMessage === undefined || runId === undefined) return undefined;
+    const content = promptByRunId.get(runId) ?? fallback;
+    // A blank prompt is a wake or a configuration notice, not a message the
+    // reader wrote. `send` would drop it at the empty guard, so the control
+    // must not be drawn rather than look pressable and do nothing (#1847/F12).
+    if (content === undefined || content.trim() === "") return undefined;
+    return () => onRetryMessage(content);
+  };
+  /** The transcript in the order it is drawn: checkpoints at their turn's end,
+   *  the persisted order otherwise. */
+  const placed = useMemo(() => placeCheckpoints(messages), [messages]);
   const visibleRun = failures.run;
   /** A chip opens the card for this session; the transcript is the session's
    *  own, so the id is not a per-row value. Stable so the memoised turns under
@@ -446,6 +543,12 @@ export function Conversation({
   const artifactsByRun = useMemo(
     () => turnArtifactsByRun(outputs ?? NO_OUTPUTS, lineage),
     [lineage, outputs],
+  );
+  /** The same selection for the files each run wrote, made once for the same
+   *  reason: every turn's list comes out of one walk of the session's records. */
+  const filesByRun = useMemo(
+    () => turnFilesByRun(executionRuns ?? NO_EXECUTIONS, outputs ?? NO_OUTPUTS, lineage, workspaceFiles),
+    [executionRuns, lineage, outputs, workspaceFiles],
   );
   const referenceClick = useMemo(
     () => onReferenceClick === undefined
@@ -480,7 +583,43 @@ export function Conversation({
    *  has said anything. So the placeholder is drawn a beat late, and anything
    *  the stream has actually produced is drawn at once. */
   const placeholder = useAfter(pending !== undefined, RUN_LINE_DELAY_MS);
-  const liveRun = (reconstructed || placeholder) && !replays.some(replay => replay.runId === visibleRun.runId);
+  // A turn the queue handed over may have produced nothing yet — the run was
+  // just adopted, its first frame only named it — but it already has the
+  // reader's question to lead with, and the transcript that does not draw it
+  // answers a question nobody can see (W4). `pending`'s own delay is not
+  // this case's: the hand-off arrives on the wire, not from the press, and
+  // waiting would only hold the question back from a turn already going.
+  const adopted = visibleRun.prompt !== undefined && !visibleRun.terminal
+    && (visibleRun.status === "running" || visibleRun.status === "blocked" || visibleRun.status === "queued");
+  const liveRun = (reconstructed || placeholder || adopted) && !replays.some(replay => replay.runId === visibleRun.runId);
+  /** The sentence a queued run begins its turn with, before the server has
+   *  persisted it (W4). Only a live run whose question has no row of its own
+   *  has one: `pending` is the ordinary send's own leading row, and
+   *  `userMessageId` names the persisted message, so between them every
+   *  question the reader can see being answered is already on the wall — the
+   *  one place this row is needed is the queued turn the hand-off adopts,
+   *  whose press left the transcript long ago. A run that never carried a
+   *  snapshot (a record from before the queue, or a wake) has no sentence to
+   *  lead with, and its turn starts with whatever the run itself draws.
+   *  The last comparison is the belt to the snapshot's braces: the server
+   *  names the message the moment it persists it, but the frame that carries
+   *  the name can still trail the re-read that lands the message — without
+   *  it the two draws side by side (the same question twice) for the gap.
+   *  The belt matches the message, not the text: content repeats (a re-sent
+   *  "继续", an earlier turn with the same sentence), and a same-text row
+   *  from a turn this run never wrote is not this run's own record. Only a
+   *  user row at least as new as the run's own start can be the persisted
+   *  question this row would duplicate. */
+  const leadingQuestion = liveRun && pending === undefined && visibleRun.prompt !== undefined
+    && (visibleRun.userMessageId === undefined || !messages.some(message => message.id === visibleRun.userMessageId))
+    && !messages.some(message => message.role === "user" && message.content === visibleRun.prompt
+      && visibleRun.startedAt !== undefined && Date.parse(message.createdAt) >= visibleRun.startedAt)
+    ? visibleRun.prompt
+    : undefined;
+  /** When the turn now streaming began. A review card stamped after it belongs
+   *  to that unfinished turn and waits for its answer; without a start time the
+   *  card is drawn as stored rather than guessed at. */
+  const liveSince = liveRun ? visibleRun.startedAt : undefined;
 
   // `liveRun` pins too: the run line is drawn a beat after the press, and a
   // pin that skipped it would leave the one line saying the run exists below
@@ -526,15 +665,22 @@ export function Conversation({
   return (
     <section className="conversation" onScroll={onScroll} ref={scroller}>
       <div className="messages" ref={content}>
-        {messages.map((message, index) => {
+        {placed.map(({ index, message }) => {
           if (failures.hiddenNoticeIds.has(message.id) || presentation.suppressedNoticeIds.has(message.id)
             || legacyPresentation.suppressedNoticeIds.has(message.id)) return null;
-          // The checkpoint is where the Reviewer's verdict belongs: the message
-          // is written when artifacts are submitted, so the card sits under the
-          // turn that produced them rather than after the whole conversation.
+          // The card is drawn at the end of its turn, after the answer it is a
+          // verdict on; `placeCheckpoints` is what puts it there.
           if (message.kind === "reviewer_checkpoint") {
             const checkpoint = message.reviewerCheckpoint;
             if (checkpoint === undefined) return null;
+            // A card written while this turn is still being written is a
+            // message between the agents, not a verdict for the reader: drawing
+            // it now would put it above the reply it is a verdict on. It waits
+            // for the turn to end. A card the coordinator wrote after an
+            // earlier turn is drawn at once, and so is one the reader started
+            // themselves — only what the run wrote is held.
+            if (liveSince !== undefined && !checkpoint.toolCallId.startsWith(MANUAL_REVIEW_PREFIX)
+              && Date.parse(message.createdAt) >= liveSince) return null;
             return (
               <ReviewCard
                 checkpoint={checkpoint}
@@ -569,10 +715,13 @@ export function Conversation({
                   usage={usageFor(replacement.runId)}
                   answered={answeredAfter[index]}
                   artifacts={artifactsByRun.get(replacement.runId ?? "")}
+                  files={filesByRun.get(replacement.runId ?? "")}
                   client={client}
                   onDecide={onDecidePermission}
                   onOpenArtifactPanel={onOpenArtifactPanel}
+                  onOpenWorkspaceFile={onOpenWorkspaceFile}
                   onPreviewArtifact={onPreviewArtifact}
+                  onPublishArtifact={onPublishArtifact}
                   onOpenSubagent={onOpenSubagent}
                   onOpenTool={onOpenTool}
                   onReferenceClick={referenceClick}
@@ -581,6 +730,8 @@ export function Conversation({
                   // `[alias]` tokens in the reconstructed text links.
                   references={message.references}
                   run={replacement}
+                  onRetry={retryFor(replacement.runId)}
+                  retryBlockedReason={retryBlockedReason}
                   onBranch={onBranch ? () => onBranch(message.id) : undefined}
                   sessionId={detail?.id}
                 />
@@ -593,15 +744,20 @@ export function Conversation({
                   usage={usageFor(replay.runId)}
                   answered={answeredAfter[index]}
                   artifacts={artifactsByRun.get(replay.runId)}
+                  files={filesByRun.get(replay.runId)}
                   client={client}
                   key={replay.runId}
                   onDecide={onDecidePermission}
                   onOpenArtifactPanel={onOpenArtifactPanel}
+                  onOpenWorkspaceFile={onOpenWorkspaceFile}
                   onPreviewArtifact={onPreviewArtifact}
+                  onPublishArtifact={onPublishArtifact}
                   onOpenSubagent={onOpenSubagent}
                   onOpenTool={onOpenTool}
                   onReferenceClick={referenceClick}
                   run={replay.state}
+                  onRetry={retryFor(replay.runId)}
+                  retryBlockedReason={retryBlockedReason}
                   sessionId={detail?.id}
                 />
               ))}
@@ -613,19 +769,34 @@ export function Conversation({
             usage={usageFor(replay.runId)}
             answered={pending !== undefined}
             artifacts={artifactsByRun.get(replay.runId)}
+            files={filesByRun.get(replay.runId)}
             client={client}
             key={replay.runId}
             onDecide={onDecidePermission}
             onOpenArtifactPanel={onOpenArtifactPanel}
+            onOpenWorkspaceFile={onOpenWorkspaceFile}
             onPreviewArtifact={onPreviewArtifact}
+            onPublishArtifact={onPublishArtifact}
             onOpenSubagent={onOpenSubagent}
             onOpenTool={onOpenTool}
             onReferenceClick={referenceClick}
             run={replay.state}
+            onRetry={retryFor(replay.runId)}
+            retryBlockedReason={retryBlockedReason}
             sessionId={detail?.id}
           />
         ))}
         {pending ? <UserRow content={pending.content} files={uploads.trailing} /> : null}
+        {/* A queued turn begins before its question is a message: the hand-off
+            replays the run's own `run.queued` snapshot, which carries the
+            sentence as it was sent, and the answer that follows starts
+            streaming under a transcript that does not show it (W4). The row
+            drawn here is that sentence — the reader's own words, up before the
+            agent has said anything. The server's persisted row takes over the
+            moment it exists (`userMessageId` names it): the leading row is
+            dropped rather than doubled, and a run whose message was already
+            written never draws one at all. */}
+        {liveRun && leadingQuestion !== undefined ? <UserRow content={leadingQuestion} /> : null}
         {/* No persisted answer to stand in for yet — the run is still going,
             or the session was created by sending into it. A replayed run is
             never here: it is in `replays`, anchored to its own answer. */}
@@ -633,14 +804,19 @@ export function Conversation({
           <AssistantTurns
             usage={usageFor(visibleRun.runId)}
             artifacts={artifactsByRun.get(visibleRun.runId ?? "")}
+            files={filesByRun.get(visibleRun.runId ?? "")}
             client={client}
             onDecide={onDecidePermission}
             onOpenArtifactPanel={onOpenArtifactPanel}
+            onOpenWorkspaceFile={onOpenWorkspaceFile}
             onPreviewArtifact={onPreviewArtifact}
+            onPublishArtifact={onPublishArtifact}
             onOpenSubagent={onOpenSubagent}
             onOpenTool={onOpenTool}
             onReferenceClick={referenceClick}
             run={visibleRun}
+            onRetry={retryFor(visibleRun.runId, pending?.content)}
+            retryBlockedReason={retryBlockedReason}
             sessionId={detail?.id}
           />
         ) : null}

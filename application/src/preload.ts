@@ -138,6 +138,22 @@ const accountSessionStorage = {
   },
 };
 
+/** HUAWEI sign-in through the system browser. The main process starts a
+ *  one-shot loopback server and returns its callback URL; the renderer builds
+ *  the account-service sign-in URL with it as `returnUrl` and asks the shell to
+ *  open it in the default browser. The ticket comes back as an IPC event.
+ *  A plain browser has no bridge: the SPA keeps its in-page navigation. */
+const accountSignIn = {
+  begin: (): Promise<{ callbackUrl: string }> => ipcRenderer.invoke("sd-shell:account-signin-begin"),
+  open: (url: string): Promise<void> => ipcRenderer.invoke("sd-shell:account-signin-open", url),
+  cancel: (): Promise<void> => ipcRenderer.invoke("sd-shell:account-signin-cancel"),
+  onResult: (callback: (result: { ticket?: string; error?: string }) => void): (() => void) => {
+    const listener = (_event: unknown, value: { ticket?: string; error?: string }) => callback(value);
+    ipcRenderer.on("sd-shell:account-signin-result", listener);
+    return () => ipcRenderer.removeListener("sd-shell:account-signin-result", listener);
+  },
+};
+
 /** The durable list of finished exports (#1154). Rows carry no filesystem path
  *  the renderer could use for a write: the folder is for display, the token is
  *  the only handle it may hand back. */
@@ -168,6 +184,16 @@ contextBridge.exposeInMainWorld("sdShell", {
    *  swapped without UA sniffing. Truth comes from the main process's world,
    *  not the renderer. */
   platform: process.platform,
+  /** [About] Read-only build identity for 设置 › 关于, resolved by the main
+   *  process from the packaged `resources/version.json` (with
+   *  `app.getVersion()` and `process.platform` as dev fallbacks). A plain
+   *  browser has no bridge and the SPA falls back to `/health`. */
+  build: (): Promise<{
+    appVersion?: string;
+    repoCommit?: string;
+    builtAt?: string;
+    platform?: string;
+  } | null> => ipcRenderer.invoke("sd-shell:build-identity"),
   /** Takeover: the shell wizard (data directory) and the startup flow
    *  always complete before any SPA is loaded in this app — loadUi happens
    *  only after the stack is healthy, which only happens after the data-dir
@@ -228,6 +254,8 @@ contextBridge.exposeInMainWorld("sdShell", {
   } | null> => ipcRenderer.invoke("sd-shell:jiuwenswarm-get-state"),
   /** Account session storage, encrypted by the main process (safeStorage). */
   accountSessionStorage,
+  /** HUAWEI sign-in through the system browser (one-shot loopback callback). */
+  accountSignIn,
   /** First-run wizard. */
   wizard,
   /** Study-package export helpers (undefined outside the shell). */

@@ -22,6 +22,8 @@ import assert from "node:assert/strict";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
+import { act, create } from "./support/dom-renderer.js";
+
 import type { ConfirmRequest, Toast } from "../src/app/use-workspace.js";
 import { TEXT } from "../src/text.js";
 import { ConfirmDialog } from "../src/views/ConfirmDialog.js";
@@ -47,6 +49,12 @@ describe("toasts", () => {
     assert.ok(markup.indexOf("上传成功") < markup.indexOf("上传失败"));
     assert.ok(markup.includes("toast-info"));
     assert.ok(markup.includes("toast-error"));
+    // The stylesheet keeps `.toast` at opacity 0 until `.visible` is present;
+    // a row that never carries it is in the DOM but unreadable on screen.
+    // `visible` is added by `ToastRow` on the frame after it mounts (Toasts.tsx),
+    // so it is not in the static markup; the tone class is what this renders.
+    assert.ok(markup.includes("toast toast-info"));
+    assert.ok(markup.includes("toast toast-error"));
     // Each row can be dismissed on its own, not just collectively.
     assert.equal(markup.split(`aria-label="${TEXT.menu.cancel}"`).length - 1, 2);
   });
@@ -106,7 +114,6 @@ describe("the one-field prompt", () => {
     const markup = renderToStaticMarkup(
       <PromptDialog
         accept={TEXT.menu.confirm}
-        eyebrow={TEXT.menu.rename}
         fieldLabel={TEXT.sessionBar.sessionTitle}
         onCancel={noop}
         onSubmit={noop}
@@ -116,6 +123,9 @@ describe("the one-field prompt", () => {
     );
 
     assert.match(markup, /role="dialog"/);
+    // The dialog's title already says what it is; the chip above it only repeated
+    // the same word (#1710), so the header draws no eyebrow at all.
+    assert.equal(markup.includes("modal-eyebrow"), false, "no eyebrow chip above the title");
     assert.ok(markup.includes('value="旧名字"'));
     assert.ok(markup.includes(TEXT.sessionBar.sessionTitle));
     assert.doesNotMatch(markup, /disabled=""/);
@@ -125,7 +135,6 @@ describe("the one-field prompt", () => {
     const markup = renderToStaticMarkup(
       <PromptDialog
         accept={TEXT.menu.confirm}
-        eyebrow={TEXT.menu.rename}
         fieldLabel={TEXT.sessionBar.sessionTitle}
         onCancel={noop}
         onSubmit={noop}
@@ -137,5 +146,130 @@ describe("the one-field prompt", () => {
     assert.ok(markup.includes('value=""'));
     assert.ok(markup.includes('placeholder="给会话起个名字"'));
     assert.match(markup, /disabled=""/);
+  });
+});
+
+describe("confirm dialog eyebrow", () => {
+  const request = (over: Partial<ConfirmRequest> = {}): ConfirmRequest => ({
+    accept: TEXT.menu.delete,
+    body: "Project 演示项目 and everything in it will be deleted.",
+    onAccept: noop,
+    title: "演示项目",
+    ...over,
+  });
+
+  const markup = (over: Partial<ConfirmRequest> = {}) =>
+    renderToStaticMarkup(React.createElement(ConfirmDialog, { onDismiss: noop, request: request(over) }));
+
+  it("draws no chip over a delete confirmation, and keeps the dialog itself", () => {
+    const out = markup({ eyebrow: "" });
+    assert.doesNotMatch(out, /modal-eyebrow/u, "no blue chip above a 删除 button");
+    assert.match(out, /演示项目/u, "the title, the thing being deleted, is still there");
+    assert.match(out, /will be deleted/u, "and the consequence");
+    assert.match(out, new RegExp(TEXT.menu.delete, "u"), "the confirm button keeps its label");
+    assert.match(out, new RegExp(TEXT.menu.cancel, "u"), "and the cancel button");
+  });
+
+  it("drops a chip that only repeats the confirm button", () => {
+    // The guard, not the call site: a caller that passes 删除 again still gets
+    // no chip, so the chip cannot come back through a copy-paste.
+    assert.doesNotMatch(markup({ accept: TEXT.menu.delete, eyebrow: TEXT.menu.delete }), /modal-eyebrow/u);
+  });
+
+  it("keeps the chip on a dialog that names its own context", () => {
+    const out = markup({ accept: TEXT.menu.confirm, eyebrow: "主机 A", title: "删除主机？" });
+    assert.match(out, /modal-eyebrow[^>]*>主机 A</u, "a context name is information and stays");
+  });
+
+  it("still shows the default chip when a dialog passes none", () => {
+    assert.match(markup({ accept: TEXT.menu.confirm, eyebrow: undefined }), /modal-eyebrow/u);
+  });
+});
+
+describe("the typed-name gate in front of a Project", () => {
+  const guarded: ConfirmRequest = {
+    accept: TEXT.menu.delete,
+    body: TEXT.errors.deleteProjectWarning("膜分离项目"),
+    onAccept: noop,
+    requireTypedName: "膜分离项目",
+    title: "膜分离项目",
+  };
+
+  it("stays disabled until the name is typed exactly", async (t) => {
+    // The dialog registers its Escape handler on `document`; this file renders
+    // to a string elsewhere, so give the hook the object it expects.
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
+    Object.defineProperty(globalThis, "document", { configurable: true, writable: true, value: new EventTarget() });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, "document", previous);
+      else Reflect.deleteProperty(globalThis, "document");
+    });
+    let view: any;
+    await act(async () => { view = create(<ConfirmDialog onDismiss={noop} request={guarded} />); });
+    try {
+      const acceptButton = () => view.root.find((node: any) => node.type === "button" && node.props.className === "primary-button");
+      const field = () => view.root.find((node: any) => node.type === "input" && node.props.className === "field-input");
+      assert.equal(acceptButton().props.disabled, true, "an empty field keeps 删除 disabled");
+      await act(async () => { field().props.onChange({ target: { value: "膜分离" } }); });
+      assert.equal(acceptButton().props.disabled, true, "a partial name is not enough");
+      await act(async () => { field().props.onChange({ target: { value: "膜分离项目 " } }); });
+      assert.equal(acceptButton().props.disabled, true, "a trailing space is not the name either");
+      await act(async () => { field().props.onChange({ target: { value: "膜分离项目" } }); });
+      assert.equal(acceptButton().props.disabled, false, "the exact name enables it");
+    } finally {
+      await act(async () => { view.unmount(); });
+    }
+  });
+
+  it("accepts from the keyboard once the name matches", async (t) => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
+    Object.defineProperty(globalThis, "document", { configurable: true, writable: true, value: new EventTarget() });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, "document", previous);
+      else Reflect.deleteProperty(globalThis, "document");
+    });
+    let accepted = 0;
+    let dismissed = 0;
+    const request: ConfirmRequest = {
+      ...guarded,
+      onAccept: () => {
+        accepted += 1;
+      },
+    };
+    let view: any;
+    await act(async () => {
+      view = create(<ConfirmDialog onDismiss={() => { dismissed += 1; }} request={request} />);
+    });
+    try {
+      const field = () => view.root.find((node: any) => node.type === "input" && node.props.className === "field-input");
+      // The field takes the focus: the reader's hands are already on the
+      // keyboard, so typing the name starts without reaching for the pointer.
+      assert.equal(field().props.autoFocus, true, "the name field takes the focus");
+
+      // Enter before the name matches does nothing. The dialog exists to make
+      // the reader state what they are destroying, so a stray key must not
+      // confirm it.
+      await act(async () => { field().props.onKeyDown({ key: "Enter" }); });
+      assert.equal(accepted, 0, "an empty field does not confirm on Enter");
+
+      await act(async () => { field().props.onChange({ target: { value: "膜分离项目" } }); });
+      // An IME's candidate-confirming Enter belongs to the IME, not to us.
+      await act(async () => { field().props.onKeyDown({ isComposing: true, key: "Enter" }); });
+      assert.equal(accepted, 0, "an IME Enter is not this dialog's");
+
+      await act(async () => { field().props.onKeyDown({ key: "Enter" }); });
+      assert.equal(accepted, 1, "the exact name plus Enter accepts");
+      assert.equal(dismissed, 1, "and it dismisses the dialog the way the button does");
+    } finally {
+      await act(async () => { view.unmount(); });
+    }
+  });
+
+  it("draws no field when the caller requires no name", () => {
+    const markup = renderToStaticMarkup(
+      <ConfirmDialog onDismiss={noop} request={{ ...guarded, requireTypedName: undefined }} />,
+    );
+    assert.doesNotMatch(markup, /field-input/u, "the prompt dialog's field is not borrowed here");
+    assert.doesNotMatch(markup, /输入项目名称/u);
   });
 });

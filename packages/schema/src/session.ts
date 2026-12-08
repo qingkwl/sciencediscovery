@@ -24,7 +24,7 @@ import type { EvolveRun } from "./evolution.js";
 import type { ManagedExecution } from "./execution.js";
 import type { ModelRunInfo, ModelThinkingEffort, ModelThinkingMode } from "./model-usage.js";
 import type { IdeaTreePhase, IdeaTreeRunSettingsSnapshot } from "./idea-tree.js";
-import type { PermissionRequest } from "./permission.js";
+import type { PermissionAction, PermissionRequest } from "./permission.js";
 import type { ApprovalMode, PlanSnapshot } from "./plan.js";
 import type { ArtifactReviewRun, PromptSkillLibraryRef, ReviewerSkipReason } from "./provenance.js";
 import type { RemoteJob } from "./remote-job.js";
@@ -53,6 +53,15 @@ export function createLocalSessionTitle(
   return fallbackSessionTitle(createdAt);
 }
 
+/**
+ * Whether a Session still carries the provisional name its first message
+ * earned: the untouched sentinel, or the neutral timestamp placeholder that a
+ * long first message stores until background naming replaces it.
+ */
+export function isProvisionalSessionTitle(title: string, createdAt: string): boolean {
+  return title === UNTITLED_SESSION_TITLE || title === fallbackSessionTitle(createdAt);
+}
+
 /** Persisted separately from archive state; archive/restore never unlocks evidence. */
 export interface ScientificMemorySummary {
   kind: "summary";
@@ -74,6 +83,14 @@ export interface ResearchSnapshot {
   storagePath?: string;
   snapshotChecksum?: string;
   continuationAvailable?: boolean;
+  /**
+   * The package declared an immutable payload it did not carry (a version or CAS
+   * object). The copy stays continuable, but it is not whole: results produced on
+   * it are not reproducible (#1532).
+   */
+  continuationDowngraded?: boolean;
+  /** The declared omissions that make the copy degraded, verbatim. */
+  missingImmutableEvidence?: string[];
   /** Original package scope; copying does not recover omitted history. */
   exportLevel?: "necessary" | "complete";
   historyLimited?: boolean;
@@ -173,6 +190,10 @@ export interface ComposerReference {
   origin?: ArtifactOrigin;
   path?: string;
   projectId?: string;
+  /** For evidence/sourcefile/dbrecord memory chips, the Session that owns the
+   *  cited node. A report may cite a node created in another Session of the
+   *  same project; the citation card reads it from this Session instead of the
+   *  report's. Absent on chip references persisted before it was recorded. */
   sessionId?: string;
   /** For artifact chips, pins the exact version cited by the claim. */
   version?: number;
@@ -385,8 +406,18 @@ export interface WorkbenchSearchResult {
   projectName?: string;
   /** For an artifact: the title of the Session that created it, absent when that Session was deleted. */
   sessionTitle?: string;
+  /** For a Session matched by its message text: the newest matching line, clipped
+   *  around the needle and including ellipses when it was cut. The scan and its
+   *  per-Session caps run from the newest turn backwards, so this is the line a
+   *  reader is most likely to remember writing. Both clients render it under the
+   *  label; `detail` alone is their Project line. */
+  snippet?: string;
   archived?: boolean;
   origin?: ArtifactOrigin;
+  /** When this row last changed, so a client can order a group newest first:
+   *  a Session's own stamp, an artifact's, or — for a Project — the stamp of
+   *  the newest Session inside it. The route promises no order of its own. */
+  updatedAt?: string;
 }
 
 export interface WorkbenchSearchResponse {
@@ -432,6 +463,44 @@ export type SessionRunStatus =
   | "cancelled"
   | "interrupted";
 
+/** Why a run is parked in `blocked`, and which pending request resolves it.
+ *  Older records predate the field and omit it. Cleared on every terminal
+ *  status: a finished run must not claim to still be waiting. */
+export type SessionRunBlockedReason =
+  | { kind: "permission"; requestId: string }
+  | { kind: "configuration"; requestId: string };
+
+/**
+ * What a run was last waiting on when it ended (#1765).
+ *
+ * `blockedReason` cannot answer this: it is cleared the moment the run stops
+ * being parked, so a turn that ended *because* an authorization went unanswered
+ * left no trace of which question it was. This field is the terminal record of
+ * that wait, separate from the live `blocked` state so the two never disagree
+ * about whether the run is still waiting.
+ *
+ * Only written when a wait is what ended the run, at the moment the run reaches
+ * a terminal status. Absent everywhere else, and absent on records written
+ * before it existed.
+ */
+export interface SessionRunEndedOn {
+  kind: "permission";
+  /** The request the run was waiting on. */
+  requestId: string;
+  action: PermissionAction;
+  resource: string;
+  /** How the wait ended. `expired` is a question nobody answered; `cancelled`
+   *  is a wait the run's own teardown cut short. Only `expired` is written
+   *  today: an aborted wait leaves the request `cancelled` and the run ends
+   *  through its ordinary cancellation exit, which is already legible from the
+   *  run's own status. The `cancelled` member stays for records written by
+   *  versions that did attribute it, so an old record still reads correctly. */
+  outcome: "cancelled" | "expired";
+  /** The wait limit in force, in ms; 0 was unbounded. Absent when the request
+   *  predates the field. */
+  waitTimeoutMs?: number;
+}
+
 export interface SessionRun {
   /** Trusted notification context, never accepted from SendMessageRequest. */
   notificationDelivery?: {
@@ -458,6 +527,17 @@ export interface SessionRun {
   configurationWait?: boolean;
   configurationResume?: { requestId: string; decision: "apply" | "dismiss"; connectorName: string };
   configurationNoticeMessageId?: string;
+  /** Set at each transition into `blocked`, cleared when the run resumes or
+   *  reaches a terminal status. Absent on records written before it existed. */
+  blockedReason?: SessionRunBlockedReason;
+  /** The authorization wait that ended this run, when one did (#1765).
+   *
+   *  Written at the same moment the run reaches a terminal status, and only
+   *  when an unanswered authorization is what stopped it. A run that waited on
+   *  a question and then carried on — because the question was answered, or
+   *  because something else stopped it later — does not carry this: the field
+   *  states why the run ended, not that a wait happened somewhere inside it. */
+  endedOn?: SessionRunEndedOn;
   annotationIds: string[];
   assistantMessageId?: string;
   createdAt: string;
@@ -497,8 +577,14 @@ export interface AgentEventEvidence {
 export type RunStreamEvent = { evidence?: AgentEventEvidence } & (
   | { type: "mcp.readiness"; summary: string; agentId?: string }
   /** Evidence with no chat equivalent. Bodies remain in immutable CAS objects. */
-  | { type: "agent.record"; name: "context.captured" | "state.committed" | "model.completed" | "context_recovery";
+  | { type: "agent.record"; name: "context.captured" | "state.committed" | "model.completed" | "context_recovery" | "preamble_continuation";
       payloadRef?: { pool: "agent-state"; digest: `sha256:${string}`; size: number; mediaType: string } }
+  /**
+   * A tool-using turn stopped on a preamble and was continued once (#1583).
+   * The transcript draws one line for it; `stalled` means the continuation also
+   * stopped on a preamble and no further invocation followed.
+   */
+  | { type: "turn.continued"; stalled?: boolean }
   /**
    * One model turn's provider-reported usage, persisted as it arrives.
    *
@@ -531,7 +617,12 @@ export type RunStreamEvent = { evidence?: AgentEventEvidence } & (
     }
   | { run: SessionRun; type: "run.queued" }
   | { reason?: string; run: SessionRun; status: SessionRunStatus; type: "run.status" }
-  | { reason?: string; runId: string; type: "run.cancelled" }
+  /** The workspace listing at the moment of cancellation, in the same shape
+   *  `run.completed` carries. A run stopped before the model's `declare_artifact`
+   *  call leaves its files in the workspace with no artifact version, so the
+   *  reader needs the list to decide what to publish. Absent on records written
+   *  before the field existed, and when the listing itself could not be read. */
+  | { files?: WorkspaceFile[]; reason?: string; runId: string; type: "run.cancelled" }
   | { droppedEvents: number; type: "run.history.truncated" }
   | { phase: "thinking"; turn: number; type: "agent.phase" }
   | { delta: string; responseId?: string; turn: number; type: "assistant.thinking.delta" }
@@ -569,6 +660,27 @@ export type RunStreamEvent = { evidence?: AgentEventEvidence } & (
   | { researchId: string; type: "idea_research.created" }
   | { request: PermissionRequest; type: "permission.required" }
   | { request: PermissionRequest; type: "permission.resolved" }
+  /**
+   * Full-access (Always Allow) approval mode auto-approved sandbox egress for
+   * one execution without showing a card. Publishing the authorization itself
+   * keeps those grants readable in the transcript and the trajectory after a
+   * reload; it never changes the approval policy and carries no credentials.
+   */
+  | {
+      /** The Agent that asked: "main" or "subagent:<id>". */
+      agentId: string;
+      authorizationId: string;
+      executionId: string;
+      hosts: string[];
+      purpose: string;
+      /** The owning run, repeated here so the record is self-describing. */
+      runId: string;
+      runnerId: string;
+      /** The grant only widens the one execution that consumes it. */
+      scope: "execution";
+      source: "always_allow";
+      type: "permission.auto_authorized";
+    }
   | { review: ArtifactReviewRun; type: "artifact_review.completed" }
   /**
    * A persisted Reviewer Specialist card changed while a main-agent tool call
@@ -577,23 +689,38 @@ export type RunStreamEvent = { evidence?: AgentEventEvidence } & (
    */
   | { message: ChatMessage; type: "reviewer_checkpoint.updated" }
   | { files: WorkspaceFile[]; message: ChatMessage; type: "run.completed" }
-  | { reason: string; type: "run.cancelled" }
-  | { error: string; errorCode: RunFailureCode; type: "run.failed" });
+  | { files?: WorkspaceFile[]; reason: string; type: "run.cancelled" }
+  | { error: string; errorCode: RunFailureCode; files?: WorkspaceFile[]; type: "run.failed" });
+
+/**
+ * Every stable failure class, as a value so a test can require that each one has
+ * a message in both locales. A new class reaches the UI only after its wording
+ * lands, which is what keeps a blank failure card from shipping.
+ */
+export const RUN_FAILURE_CODES = [
+  "SESSION_MODEL_UNAVAILABLE",
+  "invalid-tool-call",
+  "model-credential-missing",
+  "rate-limited",
+  "semantic-error",
+  "server-error",
+  // Named for the stream stopping, not for the run being "interrupted": a run
+  // status already uses that word for a run the reader or a restart stopped,
+  // and one surface cannot carry both meanings. Do not fold these back into
+  // `stream-interrupted`.
+  "stream-dropped",
+  "stream-unreadable",
+  "timeout",
+  "transport-error",
+  "unauthorized",
+] as const;
 
 /**
  * Stable failure classes for a run. The classification accompanies the original
  * error text rather than replacing it, so callers can branch on a code while
  * the user still sees what the provider actually said.
  */
-export type RunFailureCode =
-  | "SESSION_MODEL_UNAVAILABLE"
-  | "invalid-tool-call"
-  | "rate-limited"
-  | "semantic-error"
-  | "server-error"
-  | "timeout"
-  | "transport-error"
-  | "unauthorized";
+export type RunFailureCode = (typeof RUN_FAILURE_CODES)[number];
 
 export interface SessionRunEvent {
   createdAt: string;

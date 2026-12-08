@@ -59,12 +59,21 @@ const SESSION_TITLE = "晶体结构分析";
 function output(
   artifactId: string,
   version: number,
-  over: { name?: string; path?: string; sessionId?: string; sessionTitle?: string; title?: string } = {},
+  over: {
+    name?: string; path?: string; sessionId?: string; sessionTitle?: string; title?: string;
+    /** The Session whose turn wrote this version, when it is not the one the
+     *  Artifact was created in. The picker names it on the row. */
+    versionSessionId?: string;
+  } = {},
 ): JsonRecord {
   const name = over.name ?? `${artifactId}.md`;
   return {
     artifact: {
       createdAt: "2026-10-01T08:00:00.000Z",
+      // The Session that created the Artifact, as the server records it. The
+      // picker falls back to it when the creating Session is not in the
+      // sidebar's listing, so a row still names its producer.
+      createdInSessionId: over.sessionId ?? SESSION,
       // The heading a group falls back to when the Session is not in the
       // sidebar's listing: the server records the title the artifact was
       // written under, which is the Session's — never the artifact's own.
@@ -88,7 +97,7 @@ function output(
       inputArtifactVersionIds: [],
       mediaType: "text/markdown",
       projectId: "project-1",
-      sessionId: over.sessionId ?? SESSION,
+      sessionId: over.versionSessionId ?? over.sessionId ?? SESSION,
       sourcePath: over.path ?? `reports/${name}`,
       version,
     },
@@ -236,16 +245,68 @@ test.describe("版本", () => {
 
     await panel.getByRole("button", { name: "版本" }).click();
     const menu = panel.getByRole("menu", { name: "版本" });
-    await expect(menu.getByRole("menuitemradio")).toHaveText(["v3", "v2", "v1"]);
-    await expect(menu.getByRole("menuitemradio", { name: "v3" })).toHaveAttribute("aria-checked", "true");
+    // A version number alone does not say which conversation wrote it, so each
+    // row carries the producer and the clock time beside it. The time is
+    // asserted as a shape, not a literal: the browser's zone is not the test's.
+    // This feature guarantees the marker, so it is required here rather than
+    // left optional; its own wording is also pinned below.
+    await expect(menu.getByRole("menuitemradio")).toHaveText([
+      /^v3当前会话 · \d{2}:\d{2}$/u,
+      /^v2当前会话 · \d{2}:\d{2}$/u,
+      /^v1当前会话 · \d{2}:\d{2}$/u,
+    ]);
+    // The provenance is its own element, so a later change cannot quietly
+    // drop it back to a bare version number while the row text still matches.
+    await expect(menu.locator(".doc-version-meta")).toHaveText([
+      /^当前会话 · \d{2}:\d{2}$/u,
+      /^当前会话 · \d{2}:\d{2}$/u,
+      /^当前会话 · \d{2}:\d{2}$/u,
+    ]);
+    // The rows are addressed by version, since the accessible name now
+    // carries both the version and its metadata.
+    await expect(menu.getByRole("menuitemradio", { name: /^v3/u })).toHaveAttribute("aria-checked", "true");
 
-    await menu.getByRole("menuitemradio", { name: "v2" }).click();
+    await menu.getByRole("menuitemradio", { name: /^v2/u }).click();
 
     await expect(panel.locator(".doc-body")).toContainText("上一版本的内容");
     await expect(panel.getByRole("button", { name: "版本" })).toHaveText("v2");
     // The version is a property of the open document: still one tab.
     await expect(panel.locator(".doc-tab-label")).toHaveCount(1);
     expect(calls(mock, `/api/sessions/${SESSION}/artifact-versions/artifact-1-v2/content`)).toHaveLength(1);
+  });
+
+  test("a version written in another Session names that Session, not the reader's", async ({ page }) => {
+    // The reader is in 晶体结构分析; the Artifact was created in 轨道分析 and its
+    // v2 was written here. The menu has to say which is which, or v1 reads as
+    // this conversation's own work.
+    await installMockApi(page, {
+      artifactContents: { "artifact-1-v2": "本会话追加的内容" },
+      artifactsBySession: {
+        [OTHER_SESSION]: [
+          output("artifact-1", 1, { sessionId: OTHER_SESSION, sessionTitle: "轨道分析", title: "综述" }),
+          output("artifact-1", 2, {
+            sessionId: OTHER_SESSION,
+            sessionTitle: "轨道分析",
+            title: "综述",
+            versionSessionId: SESSION,
+          }),
+        ],
+      },
+      sessions: [makeSession(), makeSession({ id: OTHER_SESSION, title: "轨道分析" })],
+    });
+    const panel = await openArtifacts(page);
+
+    const other = panel.locator(".panel-output").filter({ hasText: "轨道分析" });
+    await other.locator(".panel-output-head").click();
+    await other.getByRole("button", { name: "综述" }).click();
+    await expect(panel.locator(".doc-body")).toContainText("本会话追加的内容");
+
+    await panel.getByRole("button", { name: "版本" }).click();
+    const menu = panel.getByRole("menu", { name: "版本" });
+    await expect(menu.getByRole("menuitemradio")).toHaveText([
+      /^v2当前会话 · \d{2}:\d{2}$/u,
+      /^v1轨道分析 · \d{2}:\d{2}$/u,
+    ]);
   });
 
   test("Escape closes the picker and hands focus back to its trigger", async ({ page }) => {
@@ -482,6 +543,78 @@ test.describe("子代理的运行记录", () => {
     await expect(outputs).toHaveCount(2);
   });
 
+  test("a finished shell step shows its output once and keeps audit metadata folded", async ({ page }) => {
+    // The issue's minimal reproduction: a completed `run_shell` whose captured
+    // progress repeats the streamed stdout, and whose audit details carry the
+    // execution/agent/runner/workspace identifiers. The panel used to draw all
+    // three consecutively in one output box.
+    const streamed = "batch1 written";
+    const shellStep = {
+      content: [
+        '{"executionId":"shell:1431","state":"completed","exitCode":0,"createdFiles":["outputs/literature_sources.json"],"modifiedFiles":[],"recovery":{"schemaVersion":1,"capability":"unknown","reason":"NOT_REPORTED"}}',
+        "stdout:",
+        streamed,
+        "stderr:",
+      ].join("\n"),
+      createdAt: CREATED_AT,
+      details: {
+        __detailsBoundary: { omittedPayloadFields: true, truncated: false },
+        agentId: "subagent:example",
+        executionId: "shell:1431",
+        finishedAt: CREATED_AT,
+        runnerId: "local",
+        startedAt: CREATED_AT,
+        state: "completed",
+        stderr: "[omitted]",
+        stdout: "[omitted]",
+        workspaceId: "ws_example",
+      },
+      id: "tool-shell",
+      kind: "tool",
+      progress: `${streamed}\n`,
+      status: "completed",
+      toolName: "run_shell",
+    };
+    const options = recorded();
+    const catalog = options.subagentsBySession![SESSION]![0]!;
+    options.subagentsBySession = {
+      [SESSION]: [{ ...catalog, steps: [shellStep] }],
+    };
+
+    await installMockApi(page, options);
+    await page.goto("/");
+    await page.locator(".run-fold summary").click();
+    await page.getByRole("button", { name: `Subagent ${DESCRIPTION}` }).click();
+
+    const panel = page.locator(".workspace-panel");
+    await expect(panel).toBeVisible();
+    await panel.locator("summary", { hasText: "执行详情" }).click();
+    await panel.locator(".subagent-step.is-tool summary").first().click();
+
+    const output = panel.locator(".subagent-tool-output").first();
+    await expect(output).toContainText(streamed);
+    const ordinary = await output.innerText();
+    // The command's line is stdout, and it is shown once: not again as progress.
+    expect(ordinary.split(streamed).length - 1).toBe(1);
+    expect(ordinary).toContain("stdout");
+    // The actionable subset stays; the default recovery does not.
+    expect(ordinary).toContain("outputs/literature_sources.json");
+    expect(ordinary).not.toContain("NOT_REPORTED");
+    // No audit metadata in the ordinary output.
+    for (const marker of ["executionId", "agentId", "runnerId", "workspaceId", "startedAt", "finishedAt", "[omitted]", "__detailsBoundary"]) {
+      expect(ordinary).not.toContain(marker);
+    }
+    // Progress is not repeated after the result, so it is not shown at all here.
+    await expect(panel.locator(".subagent-step-body").first()).not.toContainText("进度");
+
+    // The complete record is one click away and starts folded; nothing was dropped.
+    const audit = panel.locator(".subagent-step-audit").first();
+    expect(await audit.evaluate((node) => (node as HTMLDetailsElement).open)).toBe(false);
+    await audit.locator("summary").click();
+    await expect(audit).toContainText("agentId");
+    await expect(audit).toContainText("__detailsBoundary");
+  });
+
   test("a running child shows the steps the catalog has flushed, not only its own stream", async ({ page }) => {
     // The run that delegated this child is over; the child is not. A wake turn
     // continues it under a run of its own, and those steps are published on
@@ -635,4 +768,124 @@ test.describe("列表分隔条", () => {
       /^[1-9]\d*$/u,
     );
   });
+});
+
+test.describe("三栏的窄端", () => {
+  // #1634 F4/F6/F7: the three-column row needs the middle one to hold the
+  // widest composer footer this build draws (English's 273px, plus the 12px the
+  // job measured it over, so a 348 column and a 1200 window). Below that the
+  // panel is *closed*, not hidden, and below 1101
+  // it cannot be on screen at all, so its control is not offered.
+  const LOCALE_KEY = "sciencediscovery-desktop:locale";
+  const toggleName = { en: "Workspace panel", zh: "工作区面板" } as const;
+
+  for (const locale of ["zh", "en"] as const) {
+    const toggle = toggleName[locale];
+
+    test(`${locale}: narrowing into the band keeps the panel and folds the column`, async ({ page }) => {
+      // The fold is derived from what is open, not from how it was opened, so a
+      // panel that is already up keeps the column when the window narrows into
+      // the band and the task column folds instead (F11 on #1634).
+      await page.addInitScript(
+        ([key, value]) => localStorage.setItem(key, value),
+        [LOCALE_KEY, locale === "en" ? "en" : "zh-CN"] as const,
+      );
+      await page.setViewportSize({ width: 1440, height: 800 });
+      await installMockApi(page, { sessions: [makeSession()] });
+      await page.goto("/");
+      await page.locator(".side-session-name", { hasText: "晶体结构分析" }).click();
+      await page.getByRole("button", { name: toggle }).click();
+      await expect(page.locator(".workspace-panel")).toBeVisible();
+
+      await page.setViewportSize({ width: 1199, height: 800 });
+      await expect(page.locator(".workspace-panel")).toBeVisible();
+      await expect(page.locator(".sidebar")).toBeHidden();
+      await expect(page.locator(".app-shell")).toHaveClass(/panel-open/u);
+      // The bar's toggle is gone because the panel is the one on screen.
+      await expect(page.getByRole("button", { name: toggle })).toHaveCount(0);
+      // The space came from the task column, not from the transcript.
+      const footer = page.locator(".composer-footer").first();
+      expect(await footer.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(0);
+    });
+
+    test(`${locale}: in the band the toggle takes the sidebar's place`, async ({ page }) => {
+      await page.addInitScript(
+        ([key, value]) => localStorage.setItem(key, value),
+        [LOCALE_KEY, locale === "en" ? "en" : "zh-CN"] as const,
+      );
+      await page.setViewportSize({ width: 1199, height: 800 });
+      await installMockApi(page, { sessions: [makeSession()] });
+      await page.goto("/");
+      await page.locator(".side-session-name", { hasText: "晶体结构分析" }).click();
+      await expect(page.locator(".sidebar")).toBeVisible();
+
+      await page.getByRole("button", { name: toggle }).click();
+      await expect(page.locator(".workspace-panel")).toBeVisible();
+      await expect(page.locator(".sidebar")).toBeHidden();
+
+      const footer = page.locator(".composer-footer").first();
+      expect(await footer.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(0);
+      const mainBox = await page.locator(".main-area").boundingBox();
+      const sendBox = await page.locator(".send-button-icon").first().boundingBox();
+      expect(mainBox).not.toBeNull();
+      expect(sendBox).not.toBeNull();
+      expect(sendBox!.x).toBeGreaterThanOrEqual(mainBox!.x);
+      expect(sendBox!.x + sendBox!.width).toBeLessThanOrEqual(mainBox!.x + mainBox!.width + 1);
+    });
+
+    test(`${locale}: at 1200 the three columns stand together`, async ({ page }) => {
+      await page.addInitScript(
+        ([key, value]) => localStorage.setItem(key, value),
+        [LOCALE_KEY, locale === "en" ? "en" : "zh-CN"] as const,
+      );
+      await page.setViewportSize({ width: 1200, height: 800 });
+      await installMockApi(page, { sessions: [makeSession()] });
+      await page.goto("/");
+      await page.locator(".side-session-name", { hasText: "晶体结构分析" }).click();
+      await page.getByRole("button", { name: toggle }).click();
+      await expect(page.locator(".workspace-panel")).toBeVisible();
+      await expect(page.locator(".sidebar")).toBeVisible();
+      const footer = page.locator(".composer-footer").first();
+      expect(await footer.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(0);
+    });
+
+    test(`${locale}: where both columns fit, 显示侧栏 only restores the column`, async ({ page }) => {
+      // F12: closing the panel here would undo exactly what #1634 added.
+      await page.addInitScript(
+        ([key, value]) => localStorage.setItem(key, value),
+        [LOCALE_KEY, locale === "en" ? "en" : "zh-CN"] as const,
+      );
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await installMockApi(page, { sessions: [makeSession()] });
+      await page.goto("/");
+      await page.locator(".side-session-name", { hasText: "晶体结构分析" }).click();
+      await page.getByRole("button", { name: toggle }).click();
+      await expect(page.locator(".workspace-panel")).toBeVisible();
+
+      // Collapse the task column the way the reader would, then ask for it back.
+      await page.getByRole("button", { name: locale === "en" ? "Collapse sidebar" : "收起侧栏" }).click();
+      await expect(page.locator(".sidebar")).toBeHidden();
+      await page.getByRole("button", { name: locale === "en" ? "Show sidebar" : "显示侧栏" }).click();
+      await expect(page.locator(".sidebar")).toBeVisible();
+      await expect(page.locator(".workspace-panel")).toBeVisible();
+    });
+
+    test(`${locale}: at 960 the panel is not offered at all`, async ({ page }) => {
+      // The desktop allows 960: below 1101 the panel cannot be on screen, so the
+      // control is absent rather than opening a state nothing renders (F7).
+      await page.addInitScript(
+        ([key, value]) => localStorage.setItem(key, value),
+        [LOCALE_KEY, locale === "en" ? "en" : "zh-CN"] as const,
+      );
+      await page.setViewportSize({ width: 960, height: 800 });
+      await installMockApi(page, { sessions: [makeSession()] });
+      await page.goto("/");
+      await page.locator(".side-session-name", { hasText: "晶体结构分析" }).click();
+      await expect(page.locator(".sidebar")).toBeVisible();
+      await expect(page.getByRole("button", { name: toggle })).toHaveCount(0);
+      // The panel is rendered for the whole task page and only hidden, so the
+      // assertion is about visibility, not existence (F9 on #1634).
+      await expect(page.locator(".workspace-panel")).toBeHidden();
+    });
+  }
 });

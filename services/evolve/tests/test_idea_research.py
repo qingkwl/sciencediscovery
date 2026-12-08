@@ -3,16 +3,20 @@ import pytest
 
 pytestmark = pytest.mark.science_tags(category='ut', os='linux', arch=('amd64', 'arm64'))
 import asyncio
+import copy
 import io
 import json
+import os
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
 import urllib.error
 from pathlib import Path
 
-from sciencediscovery_evolve.vendor.idea_tree.research import IdeaTreeEngine, Interrupted, ResearchStore, node, now, parse_json
+from sciencediscovery_evolve.vendor.idea_tree import research as research_module
+from sciencediscovery_evolve.vendor.idea_tree.research import BudgetReached, IdeaTreeEngine, Interrupted, ResearchStore, node, now, parse_json
 from sciencediscovery_evolve.vendor.idea_tree.research_service import Settings
 from sciencediscovery_evolve.vendor.idea_tree.templates import snapshot
 
@@ -242,6 +246,167 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.state['nodes']), 1)
         self.assertEqual(self.state['tokens'], 100)
 
+    async def wait_until(self, predicate, timeout=2.0):
+        """Poll a condition a few milliseconds at a time (no extra worker thread)."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            await asyncio.sleep(0.01)
+        return predicate()
+
+    async def test_an_in_flight_model_call_is_abandoned_when_the_user_pauses(self):
+        # #1625: `transport` is a blocking urllib request in a worker thread, so the
+        # engine used to observe the queued pause only when the response arrived.
+        # The wait now races a 250 ms stop poll: the pause settles while the call is
+        # still blocked, and the late response is dropped instead of writing a
+        # candidate into the settled research.
+        entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+        value = dict(candidates=[dict(parentId='ROOT', direction='Late direction', hypothesis='Late candidate',
+                                      refinements=[], basedOnCandidateIds=[], addressesInsightIds=[],
+                                      targetedWeakness='x', expectedImprovement='y', newRisk='z',
+                                      rationale='r', explorationType='explore')], reason='Late answer')
+        def blocking(system, payload):
+            entered.set()
+            release.wait(10)
+            returned.set()
+            return json.dumps(value), 77
+        self.state['settings'].update(maxRounds=1, candidatesPerRound=1)
+        engine = IdeaTreeEngine(self.state, self.store, {})
+        engine.transport = blocking
+        task = asyncio.create_task(engine.run())
+        self.assertTrue(await self.wait_until(entered.is_set), 'the model call started')
+        started = time.monotonic()
+        engine.stop_action = 'pause'
+        await asyncio.wait_for(task, timeout=2)
+        self.assertLess(time.monotonic() - started, 2.0, 'the pause settles without waiting for the call')
+        self.assertFalse(returned.is_set(), 'the response is still in flight when the research settles')
+        self.assertEqual(self.state['status'], 'paused')
+        self.assertEqual(self.state['reason'], 'Paused by user')
+        self.assertEqual(self.state['tokens'], 0, 'the abandoned response contributed no reported usage')
+        self.assertFalse(self.state['usageKnown'])
+        self.assertEqual([n['kind'] for n in self.state['nodes']], ['direction'], 'no late candidate was applied')
+        # The abandoned worker returns later; its result must not be written back.
+        release.set()
+        self.assertTrue(await self.wait_until(returned.is_set), 'the worker finished after the settle')
+        await asyncio.sleep(0.1)
+        saved = self.store.read('p', 's', 'research-test')
+        self.assertEqual(saved['status'], 'paused')
+        self.assertEqual(saved['tokens'], 0)
+        self.assertEqual([n['kind'] for n in saved['nodes']], ['direction'])
+        self.assertEqual([a['status'] for a in saved['activities']], ['stopped'])
+
+    async def test_an_error_after_a_queued_stop_keeps_the_user_reason(self):
+        # #1625: the abandoned call can surface its own error while the stop is
+        # queued. The user's verdict still decides the outcome, and `end` keeps the
+        # same "Ended by user" wording as every other end path instead of the old
+        # generic "Stopped by user".
+        for action, status, reason in [('end', 'ended', 'Ended by user'), ('pause', 'paused', 'Paused by user')]:
+            gate, entered = asyncio.Event(), asyncio.Event()
+            async def broken(role, payload):
+                entered.set()
+                await gate.wait()
+                raise RuntimeError('provider unavailable')
+            engine = IdeaTreeEngine(self.state, self.store, {}, broken)
+            # Keep the poll out of this path so the exception handler is the one
+            # that settles, as when the provider fails just as the click lands.
+            engine.STOP_POLL_SECONDS = 30.0
+            task = asyncio.create_task(engine.run())
+            await entered.wait()
+            engine.stop_action = action
+            gate.set()
+            await asyncio.wait_for(task, timeout=2)
+            self.assertEqual(self.state['status'], status)
+            self.assertEqual(self.state['reason'], reason)
+
+    async def test_service_pause_abandons_the_in_flight_call_and_a_queued_end_is_not_lost(self):
+        # The user-visible journey from the issue: click pause, then end, while one
+        # model call is held open. Both answers must say which stop is queued and
+        # how long it takes to settle; the research must reach `ended` / "Ended by
+        # user" without the held call returning, and the late answer must not
+        # overwrite that settled state.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+        value = dict(candidates=[dict(parentId='ROOT', direction='Late direction', hypothesis='Late candidate',
+                                      refinements=[], basedOnCandidateIds=[], addressesInsightIds=[],
+                                      targetedWeakness='x', expectedImprovement='y', newRisk='z',
+                                      rationale='r', explorationType='explore')], reason='Late answer')
+        def blocking(engine, system, payload):
+            entered.set()
+            release.wait(10)
+            returned.set()
+            return json.dumps(value), 77
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}), \
+                patch.object(IdeaTreeEngine, 'transport', blocking):
+            created = await service.command(service.Command(projectId='p', sessionId='s', operation='create',
+                                                            objective='Goal', llm=dict(url='http://localhost', token='local')))
+            identifier = created['research']['id']
+            self.assertTrue(await self.wait_until(entered.is_set), 'the model call started')
+            paused = await service.command(service.Command(projectId='p', sessionId='s', researchId=identifier, operation='pause'))
+            self.assertEqual(paused['research']['status'], 'pausing')
+            self.assertEqual(paused['research']['pendingStop'], 'pause')
+            self.assertEqual(paused['research']['stopPollMs'], 250)
+            # `command` does not yield, so both stops are queued before the first
+            # poll can settle the pause: the later end must win.
+            ending = await service.command(service.Command(projectId='p', sessionId='s', researchId=identifier, operation='end'))
+            self.assertEqual(ending['research']['status'], 'pausing')
+            self.assertEqual(ending['research']['pendingStop'], 'end')
+            task = service._running[identifier][1]
+            await asyncio.wait_for(task, timeout=2)
+            settled = service.state_for('p', 's', identifier)
+            self.assertEqual(settled['status'], 'ended')
+            self.assertEqual(settled['reason'], 'Ended by user')
+            self.assertNotIn('pendingStop', settled)
+            self.assertFalse(returned.is_set(), 'the end lands while the call is still in flight')
+            release.set()
+            self.assertTrue(await self.wait_until(returned.is_set), 'the abandoned call returned late')
+            await asyncio.sleep(0.1)
+            after = service.state_for('p', 's', identifier)
+            self.assertEqual(after['status'], 'ended')
+            self.assertEqual(after['reason'], 'Ended by user')
+            self.assertEqual([n['kind'] for n in after['nodes']], ['direction'], 'the late candidate was discarded')
+            persisted = self.store.read('p', 's', identifier)
+            self.assertEqual(persisted['status'], 'ended')
+            self.assertEqual([a['status'] for a in persisted['activities']], ['stopped'])
+
+    async def test_service_pause_settles_while_the_call_is_blocked_and_continue_starts_immediately(self):
+        # The pause half of the same journey: the answer carries the queued stop, the
+        # runtime settles `paused` without the response, and `continue` is still the
+        # existing immediate transition back to `running`.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+        value = dict(candidates=[dict(parentId='ROOT', direction='Late direction', hypothesis='Late candidate',
+                                      refinements=[], basedOnCandidateIds=[], addressesInsightIds=[],
+                                      targetedWeakness='x', expectedImprovement='y', newRisk='z',
+                                      rationale='r', explorationType='explore')], reason='Late answer')
+        def blocking(engine, system, payload):
+            entered.set()
+            release.wait(10)
+            returned.set()
+            return json.dumps(value), 77
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}), \
+                patch.object(IdeaTreeEngine, 'transport', blocking):
+            created = await service.command(service.Command(projectId='p', sessionId='s', operation='create',
+                                                            objective='Goal', llm=dict(url='http://localhost', token='local')))
+            identifier = created['research']['id']
+            self.assertTrue(await self.wait_until(entered.is_set), 'the model call started')
+            pausing = await service.command(service.Command(projectId='p', sessionId='s', researchId=identifier, operation='pause'))
+            self.assertEqual(pausing['research']['pendingStop'], 'pause')
+            self.assertTrue(await self.wait_until(lambda: service.state_for('p', 's', identifier)['status'] == 'paused', timeout=2))
+            self.assertFalse(returned.is_set(), 'the pause did not wait for the in-flight call')
+            self.assertEqual(service.state_for('p', 's', identifier)['reason'], 'Paused by user')
+            # The late response is released and must not overwrite the pause.
+            release.set()
+            self.assertTrue(await self.wait_until(returned.is_set))
+            await asyncio.sleep(0.1)
+            self.assertEqual(service.state_for('p', 's', identifier)['status'], 'paused')
+            resumed = await service.command(service.Command(projectId='p', sessionId='s', researchId=identifier,
+                                                            operation='continue', llm=dict(url='http://localhost', token='local')))
+            self.assertEqual(resumed['research']['status'], 'running', 'continue still lands immediately')
+            await asyncio.wait_for(service._running[identifier][1], timeout=2)
+
     async def test_token_budget_and_missing_usage(self):
         self.state['settings']['maxTokens'] = 1
         await IdeaTreeEngine(self.state, self.store, {}, self.model).run()
@@ -263,6 +428,88 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('Used 0 of', self.state['reason'])
         self.assertFalse(self.state['usageKnown'])
         self.assertGreater(self.state['unreportedBudgetEstimate'], 0)
+
+    async def test_a_user_end_outranks_a_budget_exhaustion(self):
+        # Issue #1455: a stop request can land after run()'s last check_stop() and before
+        # the budget reservation, which then raises BudgetReached. The irreversible end
+        # request must win and stay terminal instead of becoming a resumable pause.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        from fastapi import HTTPException
+
+        class StopBeforeBudgetLock(asyncio.Lock):
+            """Set the user's stop at that suspension point, as a concurrent stop does."""
+            async def acquire(self):
+                engine.stop_action = 'end'
+                return await super().acquire()
+
+        self.state['settings']['maxTokens'] = 1
+        engine = IdeaTreeEngine(self.state, self.store, {}, self.model)
+        engine.usage_lock = StopBeforeBudgetLock()
+        await engine.run()
+        self.assertEqual(self.state['status'], 'ended')
+        self.assertEqual(self.state['reason'], 'Ended by user')
+        self.assertNotIn('token budget', self.state['reason'])
+        self.assertEqual(self.calls, [])
+        # `ended` is irreversible: a `continue` must be refused, unlike `paused`.
+        with patch.object(service, '_store', self.store), \
+                patch.object(service, 'start', side_effect=AssertionError('must not start')):
+            continuation = service.Command(projectId='p', sessionId='s', researchId='research-test',
+                                           operation='continue', llm=dict(url='http://localhost', token='local'))
+            with self.assertRaises(HTTPException) as conflict:
+                await service.command(continuation)
+            self.assertEqual(conflict.exception.status_code, 409)
+            self.assertIn('has ended', conflict.exception.detail)
+
+    async def test_a_user_pause_outranks_a_budget_exhaustion(self):
+        # The pause request must resolve as the user's pause, not as the budget's
+        # terminal `budget_exhausted` state.
+        class StopBeforeBudgetLock(asyncio.Lock):
+            async def acquire(self):
+                engine.stop_action = 'pause'
+                return await super().acquire()
+
+        self.state['settings']['maxTokens'] = 1
+        engine = IdeaTreeEngine(self.state, self.store, {}, self.model)
+        engine.usage_lock = StopBeforeBudgetLock()
+        await engine.run()
+        self.assertEqual(self.state['status'], 'paused')
+        self.assertEqual(self.state['reason'], 'Paused by user')
+        self.assertEqual(self.calls, [])
+
+    async def test_budget_exhaustion_without_a_stop_request_stays_terminal(self):
+        # Control: the fix must not turn plain budget exhaustion into a resumable pause.
+        self.state['settings']['maxTokens'] = 1
+        await IdeaTreeEngine(self.state, self.store, {}, self.model).run()
+        self.assertEqual(self.state['status'], 'budget_exhausted')
+        self.assertIn('Remaining token budget cannot fund the next stage', self.state['reason'])
+        self.assertIn('Used 0 of 1 tokens', self.state['reason'])
+
+    async def test_service_end_while_a_stage_hits_the_budget_settles_ended(self):
+        # The user-visible journey: `end` reaches the in-flight engine as a flag, then
+        # the in-flight stage raises BudgetReached before any stop check.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def ask(engine, role, payload, check=None):
+            entered.set()
+            await release.wait()
+            raise BudgetReached('Remaining token budget cannot fund the next stage')
+
+        with patch.object(service, '_store', self.store), patch.object(IdeaTreeEngine, 'ask', ask):
+            created = await service.command(service.Command(projectId='p', sessionId='s', operation='create',
+                                                            objective='Goal', llm=dict(url='http://localhost', token='local')))
+            identifier = created['research']['id']
+            await entered.wait()
+            ending = await service.command(service.Command(projectId='p', sessionId='s', researchId=identifier,
+                                                           operation='end'))
+            self.assertEqual(ending['research']['status'], 'pausing')
+            release.set()
+            await service._running[identifier][1]
+            settled = service.state_for('p', 's', identifier)
+            self.assertEqual(settled['status'], 'ended')
+            self.assertEqual(settled['reason'], 'Ended by user')
 
     async def test_a_branch_at_the_ceiling_records_the_direction_it_could_not_place(self):
         """F8: a candidate parent at maxDepth - 1 leaves allowance 0, so the candidate
@@ -567,6 +814,41 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state['tokens'], 30)
         self.assertEqual(len(self.state['nodes']), 1)
 
+    async def test_an_exhausted_resume_keeps_the_failure_and_invents_no_work(self):
+        # #1617: three empty ideate rounds settle `interrupted` with the model error,
+        # because a run that never produced a candidate may not finish empty. Continuing
+        # that document used to run no stage at all (round budget spent, no pending
+        # batch) and still write `completed` with only ROOT, so the user saw a success
+        # chip with no hypothesis and no action left.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        self.state['settings'].update(maxRounds=3, candidatesPerRound=1, maxSearchRounds=6)
+        async def empty(role, payload):
+            self.calls.append((role, payload))
+            return None, 19710
+        await IdeaTreeEngine(self.state, self.store, {}, empty).run()
+        self.assertEqual(self.state['status'], 'interrupted')
+        self.assertEqual(self.state['round'], 3)
+        self.assertEqual(self.state['tokens'], 6 * 19710)
+        self.assertEqual([n['kind'] for n in self.state['nodes']], ['direction'])
+        failure = self.state['reason']
+        self.assertIn('empty or truncated', failure)
+        calls, activities = len(self.calls), len(self.state['activities'])
+        # Resume through the service so `start()`'s own state write is covered too.
+        resumed = self.store.read('p', 's', 'research-test')
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}):
+            service.start(resumed, dict(url='http://localhost', token='local'))
+            await service._running[resumed['id']][1]
+        settled = self.store.read('p', 's', 'research-test')
+        # The no-op resume must not call the model, record an activity or spend tokens.
+        self.assertEqual(len(self.calls), calls)
+        self.assertEqual(len(settled['activities']), activities)
+        self.assertEqual(settled['tokens'], 6 * 19710)
+        self.assertEqual([n['id'] for n in settled['nodes']], ['ROOT'])
+        self.assertEqual(settled['status'], 'interrupted')
+        self.assertEqual(settled['reason'], failure)
+        self.assertNotEqual(settled['phase'], 'complete')
+
     async def test_invalid_parent_does_not_save_partial_batch(self):
         self.state['settings']['candidatesPerRound'] = 2
         async def invalid(role, payload):
@@ -642,14 +924,437 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             await task
             self.assertEqual(service.state_for('p', 's', identifier)['status'], 'paused')
-            # A persisted running flag after a process restart is never an auto-resume instruction.
+            # A persisted running flag after a process restart is never an auto-resume
+            # instruction, but the read path may not settle it: the verdict belongs to
+            # the startup reconciliation, not to whichever request reads first (#1456).
             saved = self.store.read('p', 's', identifier)
             saved['status'] = 'running'
             self.store.save(saved)
+            path = self.store.path('p', 's', identifier)
+            before = path.read_bytes()
+            self.assertEqual(service.state_for('p', 's', identifier)['status'], 'running')
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(service.reconcile_orphaned_researches(), 1)
+            restarted = self.store.read('p', 's', identifier)
+            self.assertEqual(restarted['status'], 'interrupted')
+            self.assertEqual(restarted['reason'], 'Service restarted; continue manually')
             self.assertEqual(service.state_for('p', 's', identifier)['status'], 'interrupted')
+            # Already settled: a second boot has nothing to do.
+            self.assertEqual(service.reconcile_orphaned_researches(), 0)
             ended = await service.command(service.Command(projectId='p', sessionId='s', researchId=identifier, operation='end'))
             self.assertEqual(ended['research']['status'], 'ended')
             self.assertNotIn(identifier, service._running)
+
+    async def test_a_research_ended_in_flight_comes_back_ended_after_a_restart(self):
+        # #1464: `end` during a live run only reached the engine's memory, so a
+        # restart before the in-flight stage returned folded the user's verdict into
+        # `interrupted` and `continue` was accepted again. The request is persisted
+        # while the run is still `pausing`, and the restart maps it to `ended`.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        from fastapi import HTTPException
+        entered = asyncio.Event()
+        async def ask(engine, role, payload, check=None):
+            entered.set()
+            await asyncio.Event().wait()  # the process dies before this call returns
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}), \
+                patch.object(IdeaTreeEngine, 'ask', ask):
+            created = await service.command(service.Command(projectId='p', sessionId='s', operation='create', objective='Goal', llm=dict(url='http://localhost', token='local')))
+            identifier = created['research']['id']
+            await entered.wait()
+            # The stage records itself as running before it awaits the model call.
+            service._running[identifier][0].state.setdefault('activities', []).append(
+                dict(role='design', nodeId='ROOT', round=1, status='running', startedAt=now(), finishedAt=None, error=None))
+            ending = await service.command(service.Command(projectId='p', sessionId='s', researchId=identifier, operation='end'))
+            # The runtime status is still `pausing`: the SSE stream keeps running and
+            # the engine settles the run normally.
+            self.assertEqual(ending['research']['status'], 'pausing')
+            # The stop intent itself is on disk while the run is still in flight.
+            in_flight = self.store.read('p', 's', identifier)
+            self.assertEqual(in_flight['status'], 'pausing')
+            self.assertEqual(in_flight['pendingStop'], 'end')
+            task = service._running[identifier][1]
+            # The process dies before the in-flight stage settles.
+            service._running.clear()
+            self.assertEqual(service.reconcile_orphaned_researches(), 1)
+            restarted = self.store.read('p', 's', identifier)
+            self.assertEqual(restarted['status'], 'ended')
+            self.assertEqual(restarted['reason'], 'Ended by user')
+            self.assertEqual([a['status'] for a in restarted['activities']], ['stopped'])
+            self.assertNotIn('pendingStop', restarted)
+            self.assertEqual(service.state_for('p', 's', identifier)['status'], 'ended')
+            with self.assertRaises(HTTPException) as conflict:
+                await service.command(service.Command(projectId='p', sessionId='s', researchId=identifier, operation='continue', llm=dict(url='http://localhost', token='local')))
+            self.assertEqual(conflict.exception.status_code, 409)
+            self.assertIn('has ended', conflict.exception.detail)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+    async def test_a_graceful_shutdown_keeps_the_pending_end_for_the_next_boot(self):
+        # The settle mark must survive any exit that did not settle the run: a
+        # cancelled drive task (SIGINT/loop shutdown) leaves `pausing`, and clearing
+        # the mark there would fold the user's `end` into `interrupted` on the next
+        # boot again (#1464).
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        from fastapi import HTTPException
+        entered = asyncio.Event()
+        async def ask(engine, role, payload, check=None):
+            entered.set()
+            await asyncio.Event().wait()
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}), \
+                patch.object(IdeaTreeEngine, 'ask', ask):
+            created = await service.command(service.Command(projectId='p', sessionId='s', operation='create', objective='Goal', llm=dict(url='http://localhost', token='local')))
+            identifier = created['research']['id']
+            await entered.wait()
+            service._running[identifier][0].state.setdefault('activities', []).append(
+                dict(role='design', nodeId='ROOT', round=1, status='running', startedAt=now(), finishedAt=None, error=None))
+            await service.command(service.Command(projectId='p', sessionId='s', researchId=identifier, operation='end'))
+            task = service._running[identifier][1]
+            # Graceful shutdown: the drive task is cancelled before the in-flight call
+            # returns, so the run never reaches a settle branch.
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            persisted = self.store.read('p', 's', identifier)
+            self.assertEqual(persisted['status'], 'pausing')
+            self.assertEqual(persisted['pendingStop'], 'end')
+            self.assertEqual(service.reconcile_orphaned_researches(), 1)
+            restarted = self.store.read('p', 's', identifier)
+            self.assertEqual(restarted['status'], 'ended')
+            self.assertEqual(restarted['reason'], 'Ended by user')
+            self.assertEqual([a['status'] for a in restarted['activities']], ['stopped'])
+            self.assertNotIn('pendingStop', restarted)
+            with self.assertRaises(HTTPException) as conflict:
+                await service.command(service.Command(projectId='p', sessionId='s', researchId=identifier, operation='continue', llm=dict(url='http://localhost', token='local')))
+            self.assertEqual(conflict.exception.status_code, 409)
+
+    async def test_a_live_end_still_settles_ended_and_drops_the_persisted_stop(self):
+        # #1464 keeps the existing invariants: `end` does not shortcut to `ended`
+        # while the run is live (so the stream, the model grant and the one research
+        # per Session guard stay as they were), the engine settles the same
+        # `ended` / `Ended by user`, and the persisted mark does not outlive it.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        from fastapi import HTTPException
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def ask(engine, role, payload, check=None):
+            entered.set()
+            await release.wait()
+            engine.check_stop()
+            return dict(candidates=[], reason='Done')
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}), \
+                patch.object(IdeaTreeEngine, 'ask', ask):
+            created = await service.command(service.Command(projectId='p', sessionId='s', operation='create', objective='Goal', llm=dict(url='http://localhost', token='local')))
+            identifier = created['research']['id']
+            await entered.wait()
+            ending = await service.command(service.Command(projectId='p', sessionId='s', researchId=identifier, operation='end'))
+            self.assertEqual(ending['research']['status'], 'pausing')
+            self.assertEqual(service.state_for('p', 's', identifier)['status'], 'pausing')
+            # No second research is admitted in this Session while the first settles.
+            with self.assertRaises(HTTPException) as conflict:
+                await service.command(service.Command(projectId='p', sessionId='s', operation='create', objective='Another goal', llm=dict(url='http://localhost', token='local')))
+            self.assertEqual(conflict.exception.status_code, 409)
+            task = service._running[identifier][1]
+            release.set()
+            await task
+            settled = self.store.read('p', 's', identifier)
+            self.assertEqual(settled['status'], 'ended')
+            self.assertEqual(settled['reason'], 'Ended by user')
+            self.assertNotIn('pendingStop', settled)
+            self.assertNotIn(identifier, service._running)
+
+    async def test_a_research_paused_in_flight_comes_back_paused_after_a_restart(self):
+        # The same restart window for `pause`: the user asked to keep the run
+        # resumable, so the recovered status is `paused`, not `interrupted`. A
+        # record written before the mark existed keeps the interrupted verdict.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        entered = asyncio.Event()
+        async def ask(engine, role, payload, check=None):
+            entered.set()
+            await asyncio.Event().wait()
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}), \
+                patch.object(IdeaTreeEngine, 'ask', ask):
+            created = await service.command(service.Command(projectId='p', sessionId='s', operation='create', objective='Goal', llm=dict(url='http://localhost', token='local')))
+            identifier = created['research']['id']
+            await entered.wait()
+            # The stage records itself as running before it awaits the model call.
+            service._running[identifier][0].state.setdefault('activities', []).append(
+                dict(role='design', nodeId='ROOT', round=1, status='running', startedAt=now(), finishedAt=None, error=None))
+            pausing = await service.command(service.Command(projectId='p', sessionId='s', researchId=identifier, operation='pause'))
+            self.assertEqual(pausing['research']['status'], 'pausing')
+            self.assertEqual(self.store.read('p', 's', identifier)['pendingStop'], 'pause')
+            task = service._running[identifier][1]
+            service._running.clear()
+            self.assertEqual(service.reconcile_orphaned_researches(), 1)
+            restarted = self.store.read('p', 's', identifier)
+            self.assertEqual(restarted['status'], 'paused')
+            self.assertEqual(restarted['reason'], 'Paused by user')
+            self.assertEqual([a['status'] for a in restarted['activities']], ['stopped'])
+            self.assertNotIn('pendingStop', restarted)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        # The dead run's own final save is not part of this simulation; drop it so the
+        # next reconciliation sees only the legacy record.
+        self.store.path('p', 's', identifier).unlink()
+        # A legacy pausing record has no mark: it keeps the restart verdict.
+        legacy = copy.deepcopy(self.state)
+        legacy.update(id='research-legacy', status='pausing', activities=[
+            dict(role='design', nodeId='ROOT', round=1, status='running', startedAt=now(), finishedAt=None, error=None)])
+        self.store.save(legacy)
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}):
+            self.assertEqual(service.reconcile_orphaned_researches(), 1)
+        settled = self.store.read('p', 's', 'research-legacy')
+        self.assertEqual(settled['status'], 'interrupted')
+        self.assertEqual(settled['reason'], 'Service restarted; continue manually')
+        self.assertEqual(settled['activities'][0]['status'], 'stopped')
+
+    def test_list_reads_the_saved_summary_not_the_full_document(self):
+        # #1470: the 5 s list path must not parse each research's full file. Saving
+        # leaves a companion projection; list reads that instead of the document.
+        self.state['nodes'].append(node('candidate-1', 'ROOT', 'A candidate', 'candidate', 1))
+        self.state.update(batch=['candidate-1'], batchCompleted=1)
+        self.store.save(self.state)
+        full = self.store.path('p', 's', 'research-test')
+        summary = self.store.summary_path('p', 's', 'research-test')
+        reads = []
+        original = Path.read_text
+        def counted(path, *args, **kwargs):
+            reads.append(path)
+            return original(path, *args, **kwargs)
+        with unittest.mock.patch.object(Path, 'read_text', counted):
+            rows = self.store.list('p', 's')
+        self.assertIn(summary, reads)
+        self.assertNotIn(full, reads)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['objective'], 'No cobalt. Compare catalyst directions.')
+        self.assertEqual(rows[0]['batch'], ['candidate-1'])
+        self.assertEqual(rows[0]['batchCompleted'], 1)
+        self.assertIn('updatedAt', rows[0])
+        self.assertNotIn('nodes', rows[0])
+        self.assertNotIn('materials', rows[0])
+        self.assertNotIn('revision', rows[0])
+
+    def test_startup_backfills_list_projections_for_older_documents(self):
+        # A document saved before the projection existed must not keep the 5 s
+        # list parsing a full tree forever. The boot pass writes the companion
+        # once; a second boot has nothing to do.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        path = self.store.path('p', 's', 'research-test')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self.state, ensure_ascii=False), encoding='utf-8')
+        self.assertFalse(self.store.summary_path('p', 's', 'research-test').exists())
+        with patch.object(service, '_store', self.store), patch.object(service.log, 'info') as info:
+            self.assertEqual(service.backfill_research_summaries(), 1)
+            info.assert_called_once_with('created %d research summary projection(s)', 1)
+            info.reset_mock()
+            self.assertEqual(service.backfill_research_summaries(), 0)
+            info.assert_not_called()
+        self.assertTrue(self.store.summary_path('p', 's', 'research-test').is_file())
+        self.assertEqual(self.store.list('p', 's')[0]['objective'], self.state['objective'])
+
+    def test_summary_write_failure_does_not_break_the_authoritative_save(self):
+        # The projection is a cache for the polled list, not the research. A full
+        # or read-only data directory must not turn a successful checkpoint into a
+        # failed run from save()'s finally block.
+        with unittest.mock.patch.object(self.store, 'write_summary', side_effect=OSError('disk full')):
+            self.store.save(self.state)
+        self.assertEqual(self.store.read('p', 's', 'research-test')['objective'], self.state['objective'])
+        self.assertFalse(self.store.summary_path('p', 's', 'research-test').exists())
+        # list still works, one full read at a time, until a later save writes it.
+        self.assertEqual(self.store.list('p', 's')[0]['objective'], self.state['objective'])
+
+    def test_a_stale_summary_marker_falls_back_when_the_document_size_changes(self):
+        # mtime alone can miss an in-place replacement whose timestamp was preserved.
+        # The marker also records the document size, so list reads the document when
+        # either part of the identity no longer matches.
+        self.store.save(self.state)
+        path = self.store.path('p', 's', 'research-test')
+        original = path.stat()
+        changed = dict(self.store.read('p', 's', 'research-test'), objective='Changed without a summary update')
+        path.write_text(json.dumps(changed, ensure_ascii=False), encoding='utf-8')
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertEqual(path.stat().st_mtime_ns, original.st_mtime_ns)
+        self.assertNotEqual(path.stat().st_size, original.st_size)
+        self.assertFalse(self.store.summary_is_current('p', 's', 'research-test'))
+        self.assertEqual(self.store.list('p', 's')[0]['objective'], 'Changed without a summary update')
+
+    def test_non_object_summary_projection_falls_back_and_backfills(self):
+        # A valid-JSON non-object (or otherwise corrupt projection) must be stale,
+        # not a 500: list reads the document and the boot pass repairs it. Two
+        # damaged files prove one bad projection cannot stop the other's migration.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        first = dict(copy.deepcopy(self.state), id='research-first', createdAt='2026-11-26T00:00:00+00:00')
+        second = dict(copy.deepcopy(self.state), id='research-second', objective='Second objective',
+                      createdAt='2026-11-26T00:00:01+00:00')
+        self.store.save(first)
+        self.store.save(second)
+        first_summary = self.store.summary_path('p', 's', 'research-first')
+        second_summary = self.store.summary_path('p', 's', 'research-second')
+        for raw in ('[]', 'null', '"text"', '3'):
+            first_summary.write_text(raw, encoding='utf-8')
+            self.assertIsNone(self.store.read_summary('p', 's', 'research-first'), raw)
+        first_summary.write_text('[]', encoding='utf-8')
+        second_summary.write_text('null', encoding='utf-8')
+        self.assertFalse(self.store.summary_is_current('p', 's', 'research-first'))
+        self.assertFalse(self.store.summary_is_current('p', 's', 'research-second'))
+        rows = {row['id']: row for row in self.store.list('p', 's')}
+        self.assertEqual(rows['research-first']['objective'], self.state['objective'])
+        self.assertEqual(rows['research-second']['objective'], 'Second objective')
+        with patch.object(service, '_store', self.store):
+            self.assertEqual(service.backfill_research_summaries(), 2)
+        self.assertTrue(self.store.summary_is_current('p', 's', 'research-first'))
+        self.assertTrue(self.store.summary_is_current('p', 's', 'research-second'))
+        repaired = {row['id']: row for row in self.store.list('p', 's')}
+        self.assertEqual(set(repaired), {'research-first', 'research-second'})
+        self.assertEqual(repaired['research-second']['objective'], 'Second objective')
+
+    async def test_service_list_uses_live_in_memory_state_without_reading_or_building_a_graph(self):
+        # The list still has to show a research this process is driving, but that
+        # branch must also stay on the summary path: no document read, no graph().
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        self.store.save(self.state)
+        live = dict(copy.deepcopy(self.state), objective='Live objective', round=7, batch=['c'], batchCompleted=1)
+        engine = IdeaTreeEngine(live, self.store, {})
+
+        def forbidden(*_args, **_kwargs):
+            raise AssertionError('the live list branch must not read or build a full tree')
+
+        with patch.object(service, '_store', self.store), \
+                patch.object(service, '_running', {live['id']: (engine, None)}), \
+                patch.object(ResearchStore, 'read', forbidden), \
+                patch.object(IdeaTreeEngine, 'graph', forbidden):
+            listed = await service.command(service.Command(projectId='p', sessionId='s', operation='list'))
+
+        self.assertNotIn('graph', listed['items'][0])
+        research = listed['items'][0]['research']
+        self.assertEqual(research['objective'], 'Live objective')
+        self.assertEqual(research['round'], 7)
+        self.assertEqual(research['batch'], ['c'])
+        self.assertEqual(research['batchCompleted'], 1)
+        self.assertEqual(research['status'], self.state['status'])
+        self.assertNotIn('nodes', research)
+        self.assertNotIn('revision', research)
+
+    async def test_service_list_answers_summaries_without_reading_full_files_or_building_graphs(self):
+        # #1470: the service list branch must use the store's projection. Reading a
+        # full document or calling graph() here would fail this test, and it would
+        # have failed before the summary companion existed.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        self.state['nodes'].append(node('candidate-1', 'ROOT', 'A candidate', 'candidate', 1))
+        self.state.update(batch=['candidate-1'], batchCompleted=1, activities=[
+            dict(role='design', nodeId='candidate-1', round=1, status='completed',
+                 startedAt=now(), finishedAt=now(), error=None)])
+        self.store.save(self.state)
+
+        def forbidden(*_args, **_kwargs):
+            raise AssertionError('the list path must not read a full research document')
+
+        full = self.store.path('p', 's', 'research-test')
+        summary = self.store.summary_path('p', 's', 'research-test')
+        reads = []
+        original = Path.read_text
+        def counted(path, *args, **kwargs):
+            reads.append(path)
+            return original(path, *args, **kwargs)
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}), \
+                patch.object(ResearchStore, 'read', forbidden), \
+                patch.object(IdeaTreeEngine, 'graph', forbidden), \
+                patch.object(Path, 'read_text', counted):
+            listed = await service.command(service.Command(projectId='p', sessionId='s', operation='list'))
+
+        self.assertIn(summary, reads, 'the list must read the saved projection')
+        self.assertNotIn(full, reads, 'the list must not read the full document')
+        self.assertEqual(len(listed['items']), 1)
+        self.assertNotIn('graph', listed['items'][0])
+        research = listed['items'][0]['research']
+        for key in ('id', 'status', 'phase', 'round', 'tokens', 'usageKnown', 'reason',
+                    'updatedAt', 'objective', 'batch', 'batchCompleted', 'activities'):
+            self.assertIn(key, research)
+        self.assertEqual(research['objective'], 'No cobalt. Compare catalyst directions.')
+        self.assertEqual(research['batch'], ['candidate-1'])
+        self.assertEqual(research['batchCompleted'], 1)
+        self.assertNotIn('nodes', research)
+        self.assertNotIn('materials', research)
+
+        # An explicit get keeps the complete document and its graph.
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}):
+            fetched = await service.command(service.Command(projectId='p', sessionId='s',
+                                                             researchId='research-test', operation='get'))
+        self.assertIn('graph', fetched)
+        self.assertTrue(any(n['id'] == 'candidate-1' for n in fetched['graph']['nodes']))
+
+    async def test_reading_a_research_never_writes_it(self):
+        # #1456: list/get/events are reads. A `running` record with no engine in
+        # this process is a restart orphan, but only the startup reconciliation may
+        # settle it: the old read path persisted `interrupted` and closed the running
+        # activities, once per streamed frame and even for an archived Session.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        self.state.update(status='running', activities=[
+            dict(role='design', nodeId='ROOT', round=1, status='running', startedAt=now(), finishedAt=None, error=None)])
+        self.store.save(self.state)
+        path = self.store.path('p', 's', 'research-test')
+        before = path.read_bytes()
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}):
+            listed = await service.command(service.Command(projectId='p', sessionId='s', operation='list'))
+            self.assertEqual([item['research']['status'] for item in listed['items']], ['running'])
+            self.assertEqual(path.read_bytes(), before, 'list must not rewrite the research')
+            fetched = await service.command(service.Command(projectId='p', sessionId='s', researchId='research-test', operation='get'))
+            self.assertEqual(fetched['research']['status'], 'running')
+            self.assertEqual(path.read_bytes(), before, 'get must not rewrite the research')
+            # The events path reads once before streaming and again on every frame.
+            response = await service.events(service.Command(projectId='p', sessionId='s', researchId='research-test', operation='events'))
+            frame = await response.body_iterator.__anext__()
+            await response.body_iterator.aclose()
+            self.assertEqual(json.loads(frame.split('data: ', 1)[1])['research']['status'], 'running')
+            self.assertEqual(path.read_bytes(), before, 'the events stream must not rewrite the research')
+
+    def test_startup_reconciliation_settles_only_orphans(self):
+        # #1456: the restart verdict is one boot-time pass, not a read side effect.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        activity = dict(role='design', nodeId='ROOT', round=1, status='running', startedAt=now(), finishedAt=None, error=None)
+        for identifier, status in [('research-running', 'running'), ('research-pausing', 'pausing'),
+                                   ('research-paused', 'paused'), ('research-completed', 'completed')]:
+            state = copy.deepcopy(self.state)
+            state.update(id=identifier, status=status, activities=[dict(activity)])
+            self.store.save(state)
+        paused_bytes = self.store.path('p', 's', 'research-paused').read_bytes()
+        completed_bytes = self.store.path('p', 's', 'research-completed').read_bytes()
+        with patch.object(service, '_store', self.store), patch.object(service.log, 'info') as info:
+            # A research this process is driving is not an orphan, even if this pass
+            # is invoked again.
+            with patch.object(service, '_running', {'research-running': (None, None)}):
+                self.assertEqual(service.reconcile_orphaned_researches(), 1)
+                info.assert_called_once_with('settled %d research(es) interrupted by a service restart', 1)
+                still_running = self.store.read('p', 's', 'research-running')
+                self.assertEqual(still_running['status'], 'running')
+                self.assertEqual(still_running['activities'][0]['status'], 'running')
+            info.reset_mock()
+            self.assertEqual(service.reconcile_orphaned_researches(), 1)
+            info.assert_called_once_with('settled %d research(es) interrupted by a service restart', 1)
+            info.reset_mock()
+            self.assertEqual(service.reconcile_orphaned_researches(), 0)
+            info.assert_not_called()
+        for identifier in ('research-running', 'research-pausing'):
+            settled = self.store.read('p', 's', identifier)
+            self.assertEqual(settled['status'], 'interrupted')
+            self.assertEqual(settled['reason'], 'Service restarted; continue manually')
+            self.assertEqual(settled['activities'][0]['status'], 'stopped')
+            self.assertTrue(settled['activities'][0]['finishedAt'])
+            self.assertEqual(settled['activities'][0]['error'], 'Service restarted')
+        # Terminal and user-paused researches are left exactly as they were.
+        self.assertEqual(self.store.path('p', 's', 'research-paused').read_bytes(), paused_bytes)
+        self.assertEqual(self.store.path('p', 's', 'research-completed').read_bytes(), completed_bytes)
+        self.assertEqual(self.store.read('p', 's', 'research-paused')['activities'][0]['status'], 'running')
 
     async def test_service_refuses_to_continue_a_budget_exhausted_research(self):
         # The Python lifecycle must reject the terminal budget state too, even if a
@@ -673,6 +1378,47 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
                 answer = await service.command(service.Command(projectId='p', sessionId='s', researchId='research-test', operation=operation))
                 self.assertEqual(answer['research']['status'], 'budget_exhausted')
             self.assertEqual(service.state_for('p', 's', 'research-test')['status'], 'budget_exhausted')
+
+    async def test_service_refuses_to_continue_a_research_that_spent_its_rounds(self):
+        # #1617: a resume with round >= maxRounds and an empty batch has nothing to run.
+        # The engine keeps such a research `interrupted`; the lifecycle must refuse the
+        # action with a readable 409 instead of reporting a no-op run as running and then
+        # completed. The persisted failure reason is left untouched.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        from fastapi import HTTPException
+        failure = 'ideate: invalid model result after one correction: empty or truncated model output; stage cannot continue'
+        self.state.update(status='interrupted', round=self.state['settings']['maxRounds'], batch=[], reason=failure)
+        self.store.save(self.state)
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}), \
+                patch.object(service, 'start', side_effect=AssertionError('must not start')):
+            continuation = service.Command(projectId='p', sessionId='s', researchId='research-test', operation='continue',
+                                           llm=dict(url='http://localhost', token='local'))
+            with self.assertRaises(HTTPException) as conflict:
+                await service.command(continuation)
+            self.assertEqual(conflict.exception.status_code, 409)
+            self.assertIn('round budget', conflict.exception.detail)
+            self.assertIn('start a new research', conflict.exception.detail)
+        settled = self.store.read('p', 's', 'research-test')
+        self.assertEqual(settled['status'], 'interrupted')
+        self.assertEqual(settled['reason'], failure)
+
+    async def test_service_still_continues_a_research_with_work_left(self):
+        # Control for #1617: only an exhausted resume is refused. A research with rounds
+        # left, or with a pending batch at the round limit, still starts as before.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        cases = [dict(round=0, batch=[]), dict(round=self.state['settings']['maxRounds'], batch=['1'])]
+        self.store.save(self.state)
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}):
+            for changes in cases:
+                saved = self.store.read('p', 's', 'research-test')
+                saved.update(status='interrupted', reason='temporary outage', **changes)
+                self.store.save(saved)
+                with patch.object(service, 'start') as start:
+                    await service.command(service.Command(projectId='p', sessionId='s', researchId='research-test',
+                                                          operation='continue', llm=dict(url='http://localhost', token='local')))
+                    start.assert_called_once()
 
     async def test_parallel_assessments_publish_independent_progress(self):
         started = asyncio.Event()
@@ -740,6 +1486,186 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved['activities'][0]['status'], 'failed')
         self.assertEqual(saved['activities'][0]['error'], 'provider unavailable')
 
+
+    async def test_revisions_reports_stat_fingerprints_without_a_tree(self):
+        # The export preview needs a cheap research change signal; parsing every
+        # tree there would make a preview cost as much as the export itself.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        self.store.save(self.state)
+        with patch.object(service, '_store', self.store), \
+                patch.object(service, 'view', side_effect=AssertionError('revisions must not build a tree')):
+            result = await service.command(service.Command(projectId='p', sessionId='s', operation='revisions'))
+        self.assertEqual([item['id'] for item in result['items']], ['research-test'])
+        item = result['items'][0]
+        self.assertEqual(set(item), {'id', 'size', 'mtimeNs', 'ctimeNs', 'active'})
+        self.assertFalse(item['active'])
+        self.assertGreater(item['size'], 0)
+        with patch.object(service, '_store', self.store), \
+                patch.object(service, '_running', {'research-test': (None, None)}):
+            active = await service.command(service.Command(projectId='p', sessionId='s', operation='revisions'))
+        self.assertTrue(active['items'][0]['active'], 'the live run registry decides active, not a stale file status')
+
+    async def test_get_can_carry_materials_only_when_asked(self):
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        self.store.save(self.state)
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}):
+            plain = await service.command(service.Command(projectId='p', sessionId='s', researchId='research-test', operation='get'))
+            carried = await service.command(service.Command(projectId='p', sessionId='s', researchId='research-test',
+                                                             operation='get', includeMaterials=True))
+        self.assertNotIn('materials', plain['research'], 'the ordinary view keeps its small answer')
+        self.assertEqual(carried['research']['materials'], 'Supplied material')
+
+    async def test_export_keeps_materials_past_the_create_bound_instead_of_dropping_them(self):
+        # The view must not silently truncate legacy data; the import is where the
+        # create bound is enforced and can answer a clear refusal.
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        self.state['materials'] = 'm' * 32001
+        carried = service.view(self.state, include_materials=True)
+        self.assertEqual(carried['research']['materials'], 'm' * 32001)
+
+    async def test_import_enforces_the_create_bounds_for_objective_and_materials(self):
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        from fastapi import HTTPException
+        base = service.view(self.state, include_materials=True)
+        at_limit = {**base, 'research': {**base['research'], 'id': 'research-at-limit',
+                                          'objective': 'o' * 16000, 'materials': 'm' * 32000}}
+        over_objective = {**base, 'research': {**base['research'], 'id': 'research-over-objective',
+                                                'objective': 'o' * 16001, 'materials': ''}}
+        over_materials = {**base, 'research': {**base['research'], 'id': 'research-over-materials',
+                                                'objective': 'short', 'materials': 'm' * 32001}}
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}):
+            restored = await service.command(service.Command(projectId='p', sessionId='s', operation='import', snapshot=at_limit))
+            self.assertEqual(restored['research']['id'], 'research-at-limit')
+            self.assertEqual(self.store.read('p', 's', 'research-at-limit')['materials'], 'm' * 32000)
+            for snapshot, identifier in ((over_objective, 'research-over-objective'), (over_materials, 'research-over-materials')):
+                with self.assertRaises(HTTPException) as refused:
+                    await service.command(service.Command(projectId='p', sessionId='s', operation='import', snapshot=snapshot))
+                self.assertEqual(refused.exception.status_code, 400)
+                self.assertFalse(self.store.path('p', 's', identifier).exists())
+
+    async def test_import_saves_a_remapped_research_with_its_tree(self):
+        # Issue #1542: a complete package carries the research `get` answer, and the
+        # import writes it through ResearchStore under remapped project/Session ids.
+        # The tree keeps its candidates, assessments and scores; `result` (a
+        # serialisation of `stages`) is the only derived field that is dropped.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        self.state['nodes'].append(node('c1', 'ROOT', 'Candidate one', 'candidate', 1))
+        self.state['nodes'][0]['childrenIds'] = ['c1']
+        self.state['nodes'][1].update(status='done', score=8,
+                                      stages={'activity': {'text': 'Independent assessment', 'score': 8}})
+        self.state.update(status='completed', round=2)
+        carried = service.view(self.state, include_materials=True)
+        self.assertIsNotNone(carried['graph']['nodes'][1]['result'])
+        self.assertEqual(carried['research']['materials'], 'Supplied material')
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}):
+            restored = await service.command(service.Command(projectId='p2', sessionId='s2', operation='import',
+                                                              snapshot=carried))
+        self.assertEqual(restored['research']['id'], 'research-test')
+        self.assertEqual(restored['research']['projectId'], 'p2')
+        self.assertEqual(restored['research']['sessionId'], 's2')
+        self.assertEqual(restored['research']['status'], 'completed')
+        saved = self.store.read('p2', 's2', 'research-test')
+        self.assertEqual([item['id'] for item in saved['nodes']], ['ROOT', 'c1'])
+        self.assertEqual(saved['nodes'][1]['score'], 8)
+        self.assertEqual(saved['nodes'][1]['stages'], {'activity': {'text': 'Independent assessment', 'score': 8}})
+        self.assertNotIn('result', saved['nodes'][1])
+        self.assertEqual(saved['materials'], 'Supplied material', 'the source materials survive the roundtrip')
+        self.assertEqual(saved['revision'], 1, 'the imported record starts its own revision sequence')
+
+    async def test_import_of_a_running_source_settles_interrupted_and_starts_nothing(self):
+        # A package can be written mid-run. The restored record must not claim a run
+        # this process is not driving, and the import must never schedule one.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        self.state.update(status='running', reason=None)
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}), \
+                patch.object(service, 'start', side_effect=AssertionError('import must not start a run')):
+            restored = await service.command(service.Command(projectId='p2', sessionId='s2', operation='import',
+                                                              snapshot=service.view(self.state)))
+        self.assertEqual(restored['research']['status'], 'interrupted')
+        self.assertIn('not resumed', restored['research']['reason'])
+        self.assertEqual(service._running, {})
+
+    async def test_import_refuses_a_malformed_or_colliding_snapshot(self):
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        from fastapi import HTTPException
+        carried = service.view(self.state)
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}):
+            with self.assertRaises(HTTPException) as malformed:
+                await service.command(service.Command(projectId='p2', sessionId='s2', operation='import',
+                                                       snapshot={'research': carried['research'], 'graph': {'nodes': []}}))
+            self.assertEqual(malformed.exception.status_code, 400)
+            self.assertFalse(self.store.path('p2', 's2', 'research-test').exists())
+            await service.command(service.Command(projectId='p2', sessionId='s2', operation='import', snapshot=carried))
+            with self.assertRaises(HTTPException) as collision:
+                await service.command(service.Command(projectId='p2', sessionId='s2', operation='import', snapshot=carried))
+            self.assertEqual(collision.exception.status_code, 409)
+
+    async def test_import_requires_one_reachable_root_and_rebuilds_children(self):
+        # A package is untrusted input. parentId is authoritative; a carried
+        # childrenIds that disagrees with it is stale, and a cycle, self-parent,
+        # second root or disconnected node must be refused before anything is
+        # written, because the engine's traversals assume a single connected tree.
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        from fastapi import HTTPException
+        base = service.view(self.state, include_materials=True)
+        root = base['graph']['nodes'][0]
+
+        def snapshot(identifier, nodes):
+            return {'research': {**base['research'], 'id': identifier}, 'graph': {**base['graph'], 'nodes': nodes}}
+
+        cycle = [
+            {**root, 'childrenIds': []},
+            {**root, 'id': 'a', 'parentId': 'b', 'depth': 1, 'childrenIds': ['b']},
+            {**root, 'id': 'b', 'parentId': 'a', 'depth': 2, 'childrenIds': ['a']},
+        ]
+        disconnected = [
+            {**root, 'childrenIds': ['a']},
+            {**root, 'id': 'a', 'parentId': 'ROOT', 'depth': 1, 'childrenIds': []},
+            {**root, 'id': 'orphan', 'parentId': None, 'depth': 0, 'childrenIds': []},
+        ]
+        stale_children = [
+            {**root, 'childrenIds': []},
+            {**root, 'id': 'c1', 'parentId': 'ROOT', 'depth': 1, 'childrenIds': ['ghost']},
+        ]
+        self_parent = [
+            {**root, 'childrenIds': []},
+            {**root, 'id': 'self', 'parentId': 'self', 'depth': 1, 'childrenIds': []},
+        ]
+        duplicate_ids = [
+            {**root, 'childrenIds': ['dup']},
+            {**root, 'id': 'dup', 'parentId': 'ROOT', 'depth': 1, 'childrenIds': []},
+            {**root, 'id': 'dup', 'parentId': 'ROOT', 'depth': 1, 'childrenIds': []},
+        ]
+        multiple_roots = [
+            {**root, 'childrenIds': []},
+            {**root, 'id': 'root2', 'parentId': None, 'depth': 0, 'childrenIds': []},
+        ]
+        with patch.object(service, '_store', self.store), patch.object(service, '_running', {}):
+            for identifier, nodes in (
+                ('research-cycle', cycle),
+                ('research-disconnected', disconnected),
+                ('research-self-parent', self_parent),
+                ('research-duplicate-ids', duplicate_ids),
+                ('research-multiple-roots', multiple_roots),
+            ):
+                with self.assertRaises(HTTPException) as refused:
+                    await service.command(service.Command(projectId='p3', sessionId='s3', operation='import',
+                                                           snapshot=snapshot(identifier, nodes)))
+                self.assertEqual(refused.exception.status_code, 400)
+                self.assertFalse(self.store.path('p3', 's3', identifier).exists())
+            await service.command(service.Command(projectId='p3', sessionId='s3', operation='import',
+                                                   snapshot=snapshot('research-stale', stale_children)))
+        saved = self.store.read('p3', 's3', 'research-stale')
+        by_id = {item['id']: item for item in saved['nodes']}
+        self.assertEqual(by_id['ROOT']['childrenIds'], ['c1'], 'children are derived from parentId')
+        self.assertEqual(by_id['c1']['childrenIds'], [], 'a stale carried child is not trusted')
 
 def test_transport_leaves_temperature_to_the_provider(monkeypatch):
     # Kimi answers 400 "invalid temperature: only 1 is allowed" to any other value.
@@ -983,3 +1909,164 @@ def test_a_research_with_non_ascii_content_reads_on_a_non_utf8_host(tmp_path):
     # Both the single read and the directory scan: `get` after a restart goes
     # through read(), `list` always goes through the scan (research_service.py).
     assert read_on_a_host_with_ascii_as_the_default_codec(tmp_path, RESEARCH_READ_SCRIPT) == "ok"
+
+
+class LiveFrameTests(unittest.IsolatedAsyncioTestCase):
+    """#1454: a live frame carries the change, not the whole tree."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = ResearchStore(Path(self.temp.name))
+        self.state = dict(id='research-test', projectId='p', sessionId='s', objective='Compare directions.',
+                          materials='material', modelId='m', settings=Settings(candidatesPerRound=1, maxDepth=6).model_dump(),
+                          template=snapshot('scientific-hypothesis-general/v1'), status='running', phase='ideate',
+                          round=0, batch=[], batchCompleted=0, tokens=0, usageKnown=True, reason=None,
+                          currentNodeId=None, createdAt=now(), updatedAt=now(),
+                          nodes=[node('ROOT', None, 'Goal', 'direction', 0)])
+
+    def grow(self, count, first=1):
+        """`count` candidates, each with a design stage big enough to show in a payload."""
+        for index in range(first, first + count):
+            added = node(str(index), 'ROOT', f'Candidate {index}', 'candidate', 1)
+            added['stages'] = {'design': {'text': 'a long design ' * 400}}
+            self.state['nodes'].append(added)
+            self.state['nodes'][0]['childrenIds'].append(str(index))
+
+    def test_a_lean_node_never_builds_the_stage_serialisation_it_omits(self):
+        # Building `result` and then deleting it was the expensive half of the frame:
+        # for a designed candidate the string is as large as the node itself.
+        from unittest.mock import patch
+        self.grow(1)
+        self.state['nodes'][1]['stages'] = {'design': {'text': 'x' * 8000}}
+        engine = IdeaTreeEngine(self.state, self.store, {})
+        calls = []
+        real = json.dumps
+
+        def counting(*args, **kwargs):
+            calls.append(args[0] if args else kwargs)
+            return real(*args, **kwargs)
+
+        with patch.object(research_module.json, 'dumps', counting):
+            lean = research_module.graph_node(self.state['nodes'][1], False)
+            self.assertEqual(calls, [], 'a frame node serialises no stages')
+            heavy = research_module.graph_node(self.state['nodes'][1], True)
+        self.assertNotIn('result', lean)
+        self.assertEqual(len(calls), 1, 'the read model still serialises stages once')
+        self.assertEqual(json.loads(heavy['result']), {'design': {'text': 'x' * 8000}})
+
+    def test_a_get_answer_still_carries_result_and_the_insight_log(self):
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        self.grow(1)
+        self.state['nodes'][1]['insightRecords'] = [dict(id='insight-1', summary='lesson')]
+        self.store.save(self.state)
+        with patch.object(service, '_store', self.store):
+            answer = service.view(self.state)
+        node = answer['graph']['nodes'][1]
+        self.assertEqual(json.loads(node['result']), {'design': {'text': 'a long design ' * 400}})
+        self.assertEqual(node['insightRecords'], [dict(id='insight-1', summary='lesson')])
+        self.assertNotIn('nodes', answer['research'])
+
+    def test_the_first_frame_is_the_whole_tree_without_the_fields_the_view_does_not_draw(self):
+        self.grow(12)
+        self.store.save(self.state)
+        graph, cursor = IdeaTreeEngine(self.state, self.store, {}).graph_frame(None)
+        self.assertTrue(graph['full'])
+        self.assertEqual(graph['revision'], self.state['revision'])
+        self.assertEqual([n['id'] for n in graph['nodes']], [n['id'] for n in self.state['nodes']])
+        self.assertEqual(len(graph['edges']), 12)
+        for item in graph['nodes']:
+            self.assertNotIn('result', item)
+            self.assertNotIn('insightRecords', item)
+            self.assertIn('stages', item)  # the node detail still renders it
+        assert cursor[0] == self.state['revision']
+
+    def test_a_frame_grows_with_the_change_not_with_the_tree(self):
+        sizes = []
+        totals = []
+        for count in (4, 40):
+            self.setUp()
+            self.grow(count)
+            self.store.save(self.state)
+            full, cursor = IdeaTreeEngine(self.state, self.store, {}).graph_frame(None)
+            self.state['nodes'][1]['status'] = 'done'
+            self.state['nodes'][1]['score'] = 7.5
+            self.store.save(self.state)
+            delta, _ = IdeaTreeEngine(self.state, self.store, {}).graph_frame(cursor)
+            self.assertFalse(delta['full'])
+            self.assertEqual(delta['since'], cursor[0], 'the frame names the revision it was computed from')
+            self.assertEqual([n['id'] for n in delta['nodes']], ['1'], 'only the node that changed')
+            self.assertLess(len(json.dumps(delta)) * 2, len(json.dumps(full)),
+                            'a whole frame is not a stand-in for a delta')
+            sizes.append(len(json.dumps(delta)))
+            totals.append(len(json.dumps(full)))
+        self.assertEqual(sizes[0], sizes[1], 'the same one-node change costs the same in a 4-node and a 40-node tree')
+        self.assertGreater(totals[1], totals[0] * 5, 'the whole tree does grow with the tree, which is what the delta avoids')
+
+    def test_a_new_node_arrives_with_its_edge_and_no_old_node(self):
+        self.store.save(self.state)
+        _, cursor = IdeaTreeEngine(self.state, self.store, {}).graph_frame(None)
+        self.grow(1)
+        self.store.save(self.state)
+        delta, _ = IdeaTreeEngine(self.state, self.store, {}).graph_frame(cursor)
+        # ROOT's child list moved, so it travels too; the other candidates do not exist.
+        self.assertEqual([n['id'] for n in delta['nodes']], ['ROOT', '1'])
+        self.assertEqual(delta['edges'], [dict(source='ROOT', target='1', type='child', ordinal=1)])
+        self.assertEqual(delta['removed'], [])
+
+    def test_a_rewritten_stage_travels_and_an_unchanged_node_does_not(self):
+        self.grow(1)
+        self.store.save(self.state)
+        _, cursor = IdeaTreeEngine(self.state, self.store, {}).graph_frame(None)
+        # Nothing moved: the frame carries no node at all, only the research fields.
+        quiet, cursor = IdeaTreeEngine(self.state, self.store, {}).graph_frame(cursor)
+        self.assertEqual(quiet['nodes'], [])
+        self.assertEqual(quiet['edges'], [])
+        self.state['nodes'][1]['stages']['design'] = {'text': 'rewritten design'}
+        self.store.save(self.state)
+        delta, cursor = IdeaTreeEngine(self.state, self.store, {}).graph_frame(cursor)
+        self.assertEqual([n['id'] for n in delta['nodes']], ['1'])
+        self.assertEqual(delta['nodes'][0]['stages'], {'design': {'text': 'rewritten design'}})
+
+    async def test_the_stream_sends_a_whole_tree_then_deltas_then_the_terminal_frame(self):
+        from unittest.mock import patch
+        from sciencediscovery_evolve.vendor.idea_tree import research_service as service
+        self.grow(20)
+        self.store.save(self.state)
+        engine = IdeaTreeEngine(self.state, self.store, {})
+        with patch.object(service, '_store', self.store), \
+                patch.object(service, '_running', {'research-test': (engine, None)}):
+            response = await service.events(service.Command(projectId='p', sessionId='s', researchId='research-test', operation='get'))
+            frames = response.body_iterator
+            first = json.loads((await anext(frames))[len('data: '):])
+            self.assertTrue(first['graph']['full'], 'a fresh stream starts from the whole tree')
+            self.assertEqual(len(first['graph']['nodes']), 21)
+            self.assertNotIn('result', first['graph']['nodes'][0])
+            self.assertEqual(first['research']['status'], 'running')
+            self.assertNotIn('nodes', first['research'])
+
+            self.state['nodes'][2]['status'] = 'done'
+            self.state['nodes'][2]['insight'] = 'candidate insight'
+            self.store.save(self.state)
+            second = json.loads((await anext(frames))[len('data: '):])
+            self.assertFalse(second['graph']['full'])
+            self.assertEqual([n['id'] for n in second['graph']['nodes']], ['2'])
+            self.assertEqual(second['graph']['nodes'][0]['insight'], 'candidate insight')
+            self.assertEqual(second['graph']['since'], first['graph']['revision'])
+
+            self.state['status'] = 'completed'
+            self.store.save(self.state)
+            last = json.loads((await anext(frames))[len('data: '):])
+            self.assertEqual(last['research']['status'], 'completed')
+            self.assertFalse(last['graph']['full'])
+            with self.assertRaises(StopAsyncIteration):
+                await anext(frames)
+
+    def test_a_revision_moves_with_every_durable_checkpoint(self):
+        self.store.save(self.state)
+        first = self.state['revision']
+        self.state['status'] = 'paused'
+        self.store.save(self.state)
+        self.assertEqual(self.state['revision'], first + 1)
+        self.assertEqual(self.store.read('p', 's', 'research-test')['revision'], first + 1)

@@ -67,6 +67,7 @@ import {
   DEFAULT_MAX_PARALLEL_TOOL_CALLS,
   ExternalWaitController,
   effectiveModelTurns,
+  isPreambleWithoutAnswer,
   resolveMaxParallelToolCalls,
   type RunEvent,
 } from "@sciencediscovery/runtime-core";
@@ -96,7 +97,9 @@ import { AgentVersionRecorder, jsonValue, type AgentVersioningOptions } from "./
 import { createRuntimePluginScope } from "../plugins/runtime.js";
 import { projectConfigurationHistory } from "../configuration/model-context.js";
 
-export const DEFAULT_AGENT_IDLE_TIMEOUT_MS = 240_000;
+// Keep equal to `DEFAULT_SYSTEM_TIMEOUT_SETTINGS.gatewayIdleTimeoutMs`: a run
+// created without an idle budget falls back to this, a new data directory to that.
+export const DEFAULT_AGENT_IDLE_TIMEOUT_MS = 900_000;
 export const DEFAULT_AGENT_TURN_TIMEOUT_MS = 0;
 
 export function configuredMaxParallelToolCalls(
@@ -378,6 +381,8 @@ class NativeAgent implements NativeAgentHandle {
   private executed = false;
   private readonly contextId: string;
   private requestText: string | undefined;
+  /** Set by the run-scoped declareArtifact wrapper below. */
+  private artifactProducedThisRun = false;
   private versionRecorder?: AgentVersionRecorder<WireMessage, ModelInput<WireMessage>, ModelUsage>;
   private inputState?: StateView;
   private inputStateTurn?: number;
@@ -392,6 +397,18 @@ class NativeAgent implements NativeAgentHandle {
     });
   }
 
+  /**
+   * The endpoint with the provider's current model token.
+   *
+   * A run can outlive a short-lived access token, so read the token per turn
+   * instead of reusing the constructor snapshot. A missing value keeps that
+   * snapshot, which is what a local model without a token relies on.
+   */
+  private currentModelEndpoint(): ModelEndpoint {
+    const token = this.options.resolveModelToken?.();
+    return token ? { ...this.endpoint, apiToken: token } : this.endpoint;
+  }
+
   private async initialize(signal: AbortSignal): Promise<void> {
     const options = this.options;
     this.plugins = await startPluginScope(options, this.durableContext, signal, options.runSubagent ? async (...args) => {
@@ -399,7 +416,20 @@ class NativeAgent implements NativeAgentHandle {
       this.versionRecorder?.childCompleted(`subagent:${result.id}`);
       return result;
     } : undefined);
-    this.toolRegistry = createToolRegistry(options, this.plugins, this.durableContext, {
+    // Artifact production is the one domain fact the preamble continuation must
+    // know and the loop cannot: track it here, for this run only, on the same
+    // callback every tool (including automatic NPU publications) goes through.
+    const toolOptions = options.declareArtifact
+      ? {
+        ...options,
+        declareArtifact: async (input: Parameters<NonNullable<NativeAgentOptions["declareArtifact"]>>[0]) => {
+          const result = await options.declareArtifact!(input);
+          this.artifactProducedThisRun = true;
+          return result;
+        },
+      }
+      : options;
+    this.toolRegistry = createToolRegistry(toolOptions, this.plugins, this.durableContext, {
       onProgress: (call, chunk) => this.emit({ type: "tool_execution_progress", toolCallId: call.id, toolName: call.name, chunk }),
       recordResult: options.versioning ? async (input) => { await this.versionRecorder?.recordObservation(input); } : undefined,
     });
@@ -553,7 +583,7 @@ class NativeAgent implements NativeAgentHandle {
       }
       const compactor = new HistoryCompactor<WireMessage>(async (prompt, signal, onProgress) => {
         const summaryTurn = await withWireSummary(modelTurnStreamer, "compaction")(
-          this.endpoint,
+          this.currentModelEndpoint(),
           "You compact conversation history into dense, factual summaries.",
           [{ role: "user", content: prompt }],
           [],
@@ -654,7 +684,8 @@ class NativeAgent implements NativeAgentHandle {
           systemPrompt: this.systemPrompt,
           tools: () => this.inputState!.read<{ specs: ReturnType<ToolRegistry<WireMessage>["visibleSpecs"]> }>("tools").specs,
         });
-      const modelClient = new ProviderModelClient<WireMessage>(this.endpoint, this.policy, withWireSummary(modelTurnStreamer, "task"));
+      const modelClient = new ProviderModelClient<WireMessage>(this.endpoint, this.policy,
+        withWireSummary(modelTurnStreamer, "task"), () => this.currentModelEndpoint());
       let reportedModelUsage = false;
       // The runtime ends the loop on a turn cut at the output limit that called
       // no tool. That is not a finished task: the model was interrupted
@@ -720,6 +751,16 @@ class NativeAgent implements NativeAgentHandle {
           maxRecoveries: MAX_OUTPUT_RECOVERIES,
           eligible: (turn) => turn.truncated === true && turn.toolCalls.length === 0,
           feedback: (turn, attempt) => outputLimitFeedback(turn, attempt),
+        },
+        // #1583: a tool-using turn that stops on "Let me inspect it…" is not a
+        // completed answer. Continue it once, inside the same turn, and let the
+        // transcript say so. A turn that wrote an artifact already delivered
+        // something and is left alone.
+        preambleRecovery: {
+          maxRecoveries: 1,
+          eligible: ({ turn }) => !this.artifactProducedThisRun
+            && isPreambleWithoutAnswer(messageText(turn.assistantMessage.content)),
+          feedback: () => preambleFeedback(),
         },
         suspendAfterTurn: this.options.suspendAfterTurn,
         waitController: this.waitController,
@@ -874,8 +915,13 @@ class NativeAgent implements NativeAgentHandle {
         break;
       case "completed":
         if (event.truncated) emit({ type: "turn_truncated" });
+        // The one extra invocation also ended on a preamble. Recorded as the
+        // same continuation outcome, but the transcript draws only one line.
+        if (event.preamblePersisted) emit({ type: "turn_continued", stalled: true });
         break;
       case "context_recovery":
+        if (event.reason === "preamble") emit({ type: "turn_continued" });
+        break;
       case "state_changed":
         break;
     }
@@ -909,6 +955,19 @@ function outputLimitFeedback(turn: { assistantMessage: WireMessage }, attempt: n
     + "handoff with artifact references.";
   if (excerpt) content += `\n\nPrevious unfinished text excerpt (not a completed result):\n${excerpt}`;
   return { role: "user", content };
+}
+
+/** The user message that asks a turn which stopped on a preamble for the result.
+ *
+ * Deliberately not another plan: the model already said what it was about to
+ * do. Reusing the output-limit shape keeps one bounded continuation, not a loop.
+ */
+function preambleFeedback(): WireMessage {
+  return { role: "user", content:
+    "[Automatic continuation 1/1] Your last message only announced the next step and then stopped, so the request is still unfinished. "
+    + "Do not restate the plan. Continue now with the actual work: call the tools you need and then return "
+    + "the result the user asked for. If the task is already complete, state the outcome and the files it "
+    + "produced instead of promising a later step." };
 }
 
 /** Build the same workspace tools as before, so handlers + governance are unchanged.

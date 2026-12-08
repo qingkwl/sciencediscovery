@@ -23,14 +23,29 @@ import type {
   ProviderModelList,
   ProviderModelPreview,
   RuntimeSettingsOverrides,
+  TestModelConnectionRequest,
 } from "./types.js";
+
+/** The packaged build's identity, as `resources/version.json` records it.
+ *  Every field is optional because a payload assembled without git metadata
+ *  (or an older payload) legitimately carries fewer of them; an absent field
+ *  is "unknown", never a made-up value. */
+export interface BuildIdentity {
+  appVersion?: string;
+  repoCommit?: string;
+  builtAt?: string;
+  platform?: string;
+}
 
 /** `GET /health` and `GET /api/health` share one handler ahead of the `/api/`
  *  token gate. An unauthenticated 200 is liveness only (`service`/`liveness`);
- *  deployment details (including `runner` and `status`) are present only when
- *  the request carries a valid bearer token. A 200 never means "you are
- *  authenticated". */
+ *  deployment details (including `runner`, `status` and `build`) are present
+ *  only when the request carries a valid bearer token. A 200 never means "you
+ *  are authenticated". */
 export interface HealthReport {
+  /** Present only for an authenticated caller whose stack was started by the
+   *  desktop shell with `SD_BUILD_*` set. A browser-only stack omits it. */
+  build?: BuildIdentity;
   liveness?: string;
   memoryGraph?: string;
   // Present only for authenticated callers. The runner's own health body
@@ -123,6 +138,29 @@ export function previewProviderModels(
 ): Promise<ProviderModelPreview> {
   return client.request<ProviderModelPreview>("/api/providers/preview-models", {
     body: JSON.stringify(body),
+    method: "POST",
+  });
+}
+
+/**
+ * Probe the values typed into the add-model form without saving them.
+ *
+ * `POST /api/providers/test-connection` builds a profile from `body` plus the
+ * candidate `model` and asks the endpoint the same question a saved profile's
+ * test would, but writes neither the provider nor the profile. A dialog closed
+ * after a test therefore leaves the catalog exactly as it was, and the probe
+ * can never rotate the key of a provider the reader has not saved. `consent`
+ * is always true: every call site is a button the user pressed, which is the
+ * consent the route requires.
+ */
+export function testDraftModelConnection(
+  client: ApiClient,
+  body: CreateModelProviderRequest,
+  model: string,
+): Promise<ModelConnectivityTestResult> {
+  const request: TestModelConnectionRequest = { ...body, consent: true, model };
+  return client.request<ModelConnectivityTestResult>("/api/providers/test-connection", {
+    body: JSON.stringify(request),
     method: "POST",
   });
 }

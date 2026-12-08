@@ -98,13 +98,27 @@ test("a Project name too long for the column ends in … and still leaves room f
 
   const add = page.getByRole("button", { name: `在「${name}」中新建会话` });
   const menu = page.getByRole("button", { name: "项目菜单" });
-  // At rest the fold is quiet, like a Session row.
-  await expect(add).toBeHidden();
-  await expect(menu).toBeHidden();
+  const strip = row.locator(".side-actions");
+  // At rest the fold is quiet, like a Session row. The hidden thing is the strip
+  // the two controls sit in: `opacity` is a group property, so the buttons' own
+  // computed opacity stays 1 under it while the group paints nothing. Hiding is
+  // `opacity` + `pointer-events`, not `display: none`, so both controls stay in
+  // the tab order — and Playwright's visibility check does not look at opacity at
+  // all. Assert the mechanism, then, rather than the word.
+  await expect(strip).toHaveCSS("opacity", "0");
+  await expect(strip).toHaveCSS("pointer-events", "none");
+  assert.equal(await label.evaluate((node) => getComputedStyle(node).maskImage), "none");
 
   // Hovering brings both back, inside the row rather than beyond the column,
   // which clips its horizontal overflow.
   await row.hover();
+  await expect(strip).toHaveCSS("opacity", "1");
+  await expect(strip).toHaveCSS("pointer-events", "auto");
+  // The strip floats over the last 50px of the name, so on that same reveal the
+  // name is masked out under it instead of being read through two transparent
+  // buttons. It is a mask and not extra padding: no glyph moves, so the name
+  // does not re-truncate as the pointer arrives.
+  assert.match(await label.evaluate((node) => getComputedStyle(node).maskImage), /linear-gradient/u);
   const rowBox = await row.boundingBox();
   assert.ok(rowBox, "the Project row has no box");
   for (const control of [add, menu]) {
@@ -138,6 +152,17 @@ test("deleting a Project asks first, then removes its fold", async ({ page }) =>
     dialog.getByText("删除项目「默认项目」会连同它下面的所有会话", { exact: false }),
   ).toBeVisible();
 
+  // The name is the gate: an empty field and a partial name both leave 删除
+  // disabled, so a click that lands in the wrong place cannot destroy a
+  // Project and everything under it. Only the exact name enables it.
+  const accept = dialog.getByRole("button", { name: "删除" });
+  const nameField = dialog.getByRole("textbox", { name: /输入项目名称/u });
+  await expect(accept).toBeDisabled();
+  await nameField.fill("默认");
+  await expect(accept).toBeDisabled();
+  await nameField.fill("默认项目");
+  await expect(accept).toBeEnabled();
+
   await dialog.locator(".secondary-button").click();
   await expect(dialog).toBeHidden();
   expect(mock.state.projects).toHaveLength(1);
@@ -147,6 +172,7 @@ test("deleting a Project asks first, then removes its fold", async ({ page }) =>
   await page.locator(".side-row.side-project").hover();
   await page.getByRole("button", { name: "项目菜单" }).click();
   await page.getByRole("menuitem", { name: "删除" }).click({ position: { x: 10, y: 10 } });
+  await page.getByRole("dialog").getByRole("textbox", { name: /输入项目名称/u }).fill("默认项目");
   await page.getByRole("dialog").getByRole("button", { name: "删除" }).click();
 
   await expect(page.locator(".side-project-toggle")).toHaveCount(0);
@@ -181,6 +207,7 @@ test("deleting the Project of the open Session leaves a draft in the inbox", asy
   await page.locator(".side-row.side-project").hover();
   await page.getByRole("button", { name: "项目菜单" }).click();
   await page.getByRole("menuitem", { name: "删除" }).click({ position: { x: 10, y: 10 } });
+  await page.getByRole("dialog").getByRole("textbox", { name: /输入项目名称/u }).fill("默认项目");
   await page.getByRole("dialog").getByRole("button", { name: "删除" }).click();
 
   // A draft, not a conversation that no longer exists: the bar is nameless and

@@ -66,6 +66,24 @@ async function temporaryDataDir(): Promise<string> {
   return await mkdtemp(resolve(root, "skill-catalog-test-"));
 }
 
+test("every bundled package in this checkout still validates", async () => {
+  // `SkillCatalog.load` contains a broken package so startup survives one, which
+  // would otherwise also hide a malformed `skills/*/SKILL.md` from this suite.
+  // Asserting the real checkout has no failures keeps that defect a CI failure
+  // while a deployment stays tolerant of it.
+  const dataDir = await temporaryDataDir();
+  try {
+    const catalog = new SkillCatalog(dataDir, repositoryRoot);
+    await catalog.load();
+    assert.deepEqual(catalog.loadFailures(), [], "a shipped bundled Skill package failed to load");
+    for (const id of BUNDLED_SKILL_IDS) {
+      assert.ok(catalog.get(id), `the bundled Skill ${id} is missing from the loaded catalog`);
+    }
+  } finally {
+    await rm(dataDir, { force: true, recursive: true });
+  }
+});
+
 test("parses Agent Skills frontmatter and rejects invalid metadata", () => {
   const parsed = parseSkillMarkdown(markdown());
   assert.equal(parsed.frontmatter.name, "portable-skill");
@@ -102,6 +120,75 @@ test("loads legacy managed Skills without descriptions but rejects new packages 
     assert.throws(
       () => packageFromUpload("legacy-description.md", Buffer.from("---\nname: legacy-description-skill\n---\n\n# New\n")),
       /description must be a non-empty string/,
+    );
+  } finally {
+    await rm(dataDir, { force: true, recursive: true });
+  }
+});
+
+test("SKILL.md, a file and a folder are edited under the revision the editor saw", async () => {
+  const dataDir = await temporaryDataDir();
+  try {
+    const catalog = new SkillCatalog(dataDir, repositoryRoot);
+    await catalog.load();
+    const created = await catalog.createPackage({
+      description: "Edited from the file editor.",
+      instructions: "# Start\n\nBegin here.",
+      name: "file-editor",
+      resources: [
+        { content: "# A", path: "references/a.md" },
+        { content: "# B", path: "references/b.md" },
+        { content: "print(1)", path: "scripts/run.py" },
+      ],
+    });
+
+    // The editor reads the whole document, frontmatter included.
+    const raw = catalog.readSkillMarkdown("file-editor");
+    assert.equal(raw.revision, created.currentRevision);
+    assert.match(raw.content, /name: file-editor/u);
+
+    const saved = await catalog.updateSkillMarkdown("file-editor", {
+      content: raw.content.replace("# Start", "# Replaced"),
+      expectedRevision: raw.revision,
+    });
+    assert.equal(saved.currentRevision, raw.revision + 1);
+    assert.match(saved.instructions, /# Replaced/u);
+
+    const afterDelete = await catalog.deleteFile("file-editor", "references/a.md", {
+      expectedRevision: saved.currentRevision,
+    });
+    assert.deepEqual(afterDelete.resources.map((resource) => resource.path).sort(), ["references/b.md", "scripts/run.py"]);
+
+    // A whole folder moves with its files.
+    const afterRename = await catalog.renameFile("file-editor", "references", {
+      expectedRevision: afterDelete.currentRevision,
+      to: "docs",
+    });
+    assert.deepEqual(afterRename.resources.map((resource) => resource.path).sort(), ["docs/b.md", "scripts/run.py"]);
+
+    await assert.rejects(
+      () => catalog.deleteFile("file-editor", "SKILL.md", { expectedRevision: afterRename.currentRevision }),
+      /SKILL\.md cannot be deleted/u,
+    );
+    await assert.rejects(
+      () => catalog.renameFile("file-editor", "docs/b.md", { expectedRevision: 1, to: "x.md" }),
+      /revision conflict/u,
+    );
+    // A file may not take a folder's name: the writer would have to mkdir a
+    // path a file occupies (or the reverse), which used to surface as EEXIST.
+    await assert.rejects(
+      () => catalog.renameFile("file-editor", "scripts/run.py", {
+        expectedRevision: afterRename.currentRevision,
+        to: "docs",
+      }),
+      /both a file and a folder/u,
+    );
+    await assert.rejects(
+      () => catalog.updateFile("file-editor", "docs", {
+        content: "not a folder",
+        expectedRevision: afterRename.currentRevision,
+      }),
+      /both a file and a folder/u,
     );
   } finally {
     await rm(dataDir, { force: true, recursive: true });

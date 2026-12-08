@@ -12,13 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { createSession, ensureInbox } from "../api/sessions.js";
 import type { ApiClient } from "../api/client.js";
+import type { Specialist } from "../api/types.js";
 import type { WorkspaceActions, WorkspaceState } from "../app/use-workspace.js";
 import { TEXT } from "../text.js";
 import { claimsEscape } from "./dialog-escape.js";
+import { useDialogFocusTrap } from "./use-dialog-focus-trap.js";
 import { SidebarToggle } from "./SidebarToggle.js";
+import { AboutSettings } from "./settings/AboutSettings.js";
 import { GeneralSettings } from "./settings/GeneralSettings.js";
 import { ModelSettings } from "./settings/ModelSettings.js";
 import { ModelUsageSettings } from "./settings/ModelUsageSettings.js";
@@ -39,6 +43,7 @@ import { IdeaTreeSettings } from "./settings/IdeaTreeSettings.js";
 /** The original desktop nav, extended with MCP, 专家, 科学记忆 and 超时. */
 export type SettingsGroup =
   | "general"
+  | "about"
   | "memory"
   | "models"
   | "usage"
@@ -58,7 +63,7 @@ export type SettingsGroup =
 type CategoryId = "system" | "intelligence" | "connection" | "workspace";
 
 const CATEGORIES: { groups: SettingsGroup[]; id: CategoryId }[] = [
-  { groups: ["general"], id: "system" },
+  { groups: ["general", "about"], id: "system" },
   // 科学记忆 is how the agent remembers what it read and made, so it sits with
   // the intelligence settings and after 专家, the last thing that is given to
   // the agent rather than the environment it runs in.
@@ -71,7 +76,15 @@ function categoryOf(group: SettingsGroup): CategoryId {
   return CATEGORIES.find((category) => category.groups.includes(group))?.id ?? "system";
 }
 
+function SettingsMain({ standalonePage, children: [navigation, detail] }: {
+  standalonePage?: ReactNode;
+  children: [ReactNode, ReactNode];
+}) {
+  return <div className="settings-main">{navigation}{standalonePage ?? detail}</div>;
+}
+
 interface Props {
+  onTrySpecialist?: (specialist: Specialist, prompt?: string) => Promise<void>;
   actions: WorkspaceActions;
   client: ApiClient;
   group: SettingsGroup;
@@ -95,6 +108,7 @@ interface Props {
  * its own fields as they are left.
  */
 export function SystemSettingsDialog({
+  onTrySpecialist,
   actions,
   client,
   group,
@@ -109,7 +123,9 @@ export function SystemSettingsDialog({
    *  pane keeps the width rather than reflowing around a zero column. */
   const [navOpen, setNavOpen] = useState(true);
   const [addingModel, setAddingModel] = useState(false);
-  const [addingSpecialist, setAddingSpecialist] = useState(false);
+  const [specialistSubpage, setSpecialistSubpage] = useState(false);
+  /** The panel the keyboard is kept inside; see the effect below. */
+  const panel = useRef<HTMLElement>(null);
 
   // A group picked from the directory opens its category, so a collapsed one
   // never hides the choice the user just made.
@@ -121,13 +137,17 @@ export function SystemSettingsDialog({
   // state lives in the pane and unmounts here.
   useEffect(() => {
     setAddingModel(false);
-    setAddingSpecialist(false);
+    setSpecialistSubpage(false);
   }, [group]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       // A modal form over this surface claims Escape first; the settings
-      // surface closes only when nothing above it wanted the key.
+      // surface closes only when nothing above it wanted the key. The window
+      // listener is kept rather than a dialog-stack token because the forms
+      // this surface opens (a model form, an MCP details drawer, a skill
+      // dialog) keep their own listeners and do not take tokens; the reading
+      // mode behind it stands back for this surface instead.
       if (!claimsEscape(event)) return;
       onClose();
     };
@@ -135,12 +155,26 @@ export function SystemSettingsDialog({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
 
+  // The backdrop makes this surface modal for the pointer; until #1485 it was
+  // modal for the pointer only. The focus stayed on the rail's 设置, #1485
+  // measured 23 Tabs through the page the scrim was hiding and the 47th to
+  // `BODY` and round again. This is the rule 导入会话 and 我要反馈 already use:
+  // the panel takes the focus on open, Tab wraps at its two ends, and closing
+  // gives the focus back to the control that opened it — so a reader who opens
+  // 设置 with the keyboard stays inside it until Escape.
+  // The panel holds the keyboard while it is open, and the shared trap hands the
+  // focus back to whatever opened it (#1745). Its listener sits on the panel so a
+  // drawer that traps first can call preventDefault and this one stands down.
+  useDialogFocusTrap(panel, { initial: "panel" });
+
   const meta = TEXT.settings.system.groups[group];
 
   const pane = (() => {
     switch (group) {
       case "general":
         return <GeneralSettings onShowGuide={onShowGuide} />;
+      case "about":
+        return <AboutSettings client={client} />;
       case "memory":
         return <MemorySettings client={client} />;
       case "models":
@@ -163,6 +197,16 @@ export function SystemSettingsDialog({
           <McpServers
             client={client}
             onConfirm={actions.confirmAction}
+            onTry={async (id) => {
+              const inbox = state.inboxProject ?? await ensureInbox(client);
+              const modelId = state.detail?.modelId ?? state.defaultModelId;
+              const session = await createSession(client, inbox.id, { settingsOverrides: {
+                enabledConnectorIds: [id], ...(modelId ? { modelId } : {}),
+              } });
+              await actions.refreshSessions();
+              await actions.openSession(session.id, inbox.id);
+              onClose();
+            }}
             onToast={actions.toast}
           />
         );
@@ -170,7 +214,8 @@ export function SystemSettingsDialog({
         return (
           <SpecialistsSettings
             client={client}
-            onCancelCreate={addingSpecialist ? () => setAddingSpecialist(false) : undefined}
+            onSubpageChange={setSpecialistSubpage}
+            onTry={onTrySpecialist}
             onConfirm={actions.confirmAction}
           />
         );
@@ -224,8 +269,10 @@ export function SystemSettingsDialog({
       <section
         aria-label={TEXT.settings.system.title}
         aria-modal="true"
-        className={`config-panel${navOpen ? "" : " is-nav-collapsed"}`}
+        className={`config-panel${navOpen ? "" : " is-nav-collapsed"}${group === "specialists" && specialistSubpage ? " is-specialist-subpage" : ""}`}
+        ref={panel}
         role="dialog"
+        tabIndex={-1}
       >
         <nav aria-label={TEXT.settings.system.navLabel} className="settings-group-nav">
           <div className="settings-nav-head">
@@ -269,7 +316,7 @@ export function SystemSettingsDialog({
           </div>
         </nav>
 
-        <div className="settings-main">
+        <SettingsMain standalonePage={group === "specialists" ? pane : undefined}>
           {/* Folded, the directory's folder moves to the pane's top-left,
               where the session bar keeps its own: outside the scrolling
               detail, so a long page cannot carry it away. */}
@@ -278,7 +325,7 @@ export function SystemSettingsDialog({
               <SidebarToggle onClick={() => setNavOpen(true)} open={false} />
             </div>
           )}
-          {group === "skills" ? pane : (
+          {group === "skills" || group === "mcp" ? pane : (
             <div className="settings-group-detail" key={group}>
               <header className="settings-detail-header">
                 <div>
@@ -289,17 +336,13 @@ export function SystemSettingsDialog({
                   <button className="pill-button is-dark" onClick={() => setAddingModel(true)} type="button">
                     {TEXT.settings.model.add}
                   </button>
-                ) : group === "specialists" ? (
-                  <button className="pill-button is-dark" onClick={() => setAddingSpecialist(true)} type="button">
-                    {TEXT.settings.system.specialists.add}
-                  </button>
                 ) : null}
               </header>
 
               {pane}
             </div>
           )}
-        </div>
+        </SettingsMain>
       </section>
     </div>
   );

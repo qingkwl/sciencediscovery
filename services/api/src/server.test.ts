@@ -27,11 +27,12 @@ import type { TestContext } from "node:test";
 
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { createRunnerServer, type RunnerConfig } from "@sciencediscovery/runner";
 import { RemoteComputeClient, type RemoteSshAccess, type RemoteTransport, type RunnerClient } from "@sciencediscovery/executor";
 import { ModelCatalogFetchError } from "@sciencediscovery/model";
-import { resolveModelFacts } from "@sciencediscovery/schema";
+import { PermissionWaitExpiredError, resolveModelFacts } from "@sciencediscovery/schema";
 import type {
   ApiError,
   ArtifactDerivation,
@@ -101,7 +102,7 @@ import type {
   WorkspaceFileProvenance,
   WorkspaceUploadResult,
 } from "@sciencediscovery/schema";
-import { createLocalSessionTitle, UNTITLED_SESSION_TITLE } from "@sciencediscovery/schema";
+import { createLocalSessionTitle, DEFAULT_SYSTEM_TIMEOUT_SETTINGS, fallbackSessionTitle, UNTITLED_SESSION_TITLE } from "@sciencediscovery/schema";
 import {
   createWorkspaceTools,
   DEFAULT_MAX_CONCURRENT_SUBAGENTS,
@@ -125,13 +126,14 @@ import {
   waitForPermissionDecision,
   type ServerConfig,
 } from "./server.js";
+import { waitUntil } from "../../../test/helpers/wait-until.js";
 import { offlineMcpTransport } from "./mcp/offline-transport.fixture.js";
 import { createJiuwenSwarmAgentFactory } from "./agent-run/jiuwenswarm-agent.js";
 import { SkillCatalog } from "@sciencediscovery/specialist";
-import type { NativeAgentOptions } from "./native-agent/index.js";
+import { DEFAULT_AGENT_IDLE_TIMEOUT_MS, type NativeAgentOptions } from "./native-agent/index.js";
 import { createPublicBiomedSources } from "@sciencediscovery/mcp-sources";
 import { SAMPLE_SESSION_MARKER } from "./sample-session/index.js";
-import { SessionStore } from "./store.js";
+import { PermissionRequestExpiredError, SessionStore } from "./store.js";
 import { EvolutionStore } from "./evolution/store.js";
 import type { McpCatalog, McpInvokeResponse } from "@sciencediscovery/schema";
 import type { McpTransportClient } from "@sciencediscovery/data-source";
@@ -491,6 +493,60 @@ async function waitForRemoval(path: string, timeoutMs = 10_000): Promise<void> {
   }
 }
 
+/**
+ * [W37-② regression] The MCP catalog refresh and the sample-session seed now
+ * run from a `ready.then` hook (plus a settle delay) instead of inside the
+ * boot window, so an API that just started listening briefly reports fixture
+ * connectors as unavailable and has not seeded the sample Session yet. Tests
+ * that assert on either of those observables wait for the same milestones the
+ * application itself waits for. `connectors` polls `/api/mcp/sources` until
+ * every WANTED source is ready (only the fixture's transport can serve them —
+ * the built-in registry lists many more sources that stay unavailable here);
+ * `sampleSession` waits for the sample Project to appear, and
+ * `sampleSessionTitle` (+ `sampleRoot`) deepens it to the seed's completion
+ * marker: seedSampleSession writes project → session → artifact blobs →
+ * dozens of files → subagents → the .sample-session-seeded marker LAST (its
+ * all-or-nothing completion signal), so any observable the test asserts on
+ * below the project row — runs, workspace files, artifact outputs — can
+ * still be in flight at every earlier milestone. The marker file is the one
+ * gate that covers them all. Both only
+ * apply to the tests that need them, keeping the rest of the suite on the
+ * pre-W37-② "listening is enough" contract.
+ */
+async function awaitBootTestBoot(origin: string, options: { connectors?: readonly string[]; sampleSession?: boolean; sampleSessionTitle?: string; sampleRoot?: string } = {}): Promise<void> {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    try {
+      const health = await fetch(`${origin}/api/health`, { signal: AbortSignal.timeout(2_000) });
+      if (health.status === 200) {
+        if (options.sampleSession) {
+          if (options.sampleSessionTitle && options.sampleRoot) {
+            // The seed's write order is project → session → artifact blobs →
+            // dozens of files → subagents → marker LAST (its all-or-nothing
+            // completion signal). Every API-visible milestone — sessions
+            // listed, runs non-empty, files served — appears BEFORE the writes
+            // that follow it, so polling any of them races the tail of the
+            // seed (run 47013378955: the files assertion read the workspace
+            // before work/sensitivity_summary.md landed). The marker file is
+            // the one wait that subsumes them all.
+            if (existsSync(resolve(options.sampleRoot, SAMPLE_SESSION_MARKER))) return;
+          } else {
+            // Shallow tier: the sample Project listing is enough.
+            const projects = await jsonRequest<Project[]>(`${origin}/api/projects`, { headers: authorization, signal: AbortSignal.timeout(2_000) });
+            if (projects.body.some((project) => project.name === "示例项目")) return;
+          }
+        } else if (options.connectors?.length) {
+          const sources = await jsonRequest<Array<{ manifest: { id: string }; status: { status: string } }>>(`${origin}/api/mcp/sources`, { headers: authorization, signal: AbortSignal.timeout(2_000) });
+          const wanted = options.connectors;
+          if (wanted.every((id) => sources.body.some((source) => source.manifest.id === id && source.status.status === "ready"))) return;
+        } else return;
+      }
+    } catch { /* boot still settling; keep polling */ }
+    if (Date.now() >= deadline) assert.fail(`Fixture API did not reach the awaited boot milestone within 30s: ${JSON.stringify(options)}`);
+    await new Promise((done) => setTimeout(done, 100));
+  }
+}
+
 async function removeTestRoot(root: string): Promise<void> {
   const api = testApiOrigins.get(root);
   if (api) {
@@ -508,13 +564,11 @@ async function removeTestRoot(root: string): Promise<void> {
         await jsonRequest(`${origin}/api/sessions/${session.id}/run/cancel`, { headers: authorization, method: "POST" });
       }
     }
-    const deadline = Date.now() + 10000;
-    let status = await jsonRequest<RuntimeStatus>(`${origin}/api/runtime-status`, { headers: authorization });
-    while (status.body.sessions.length && Date.now() < deadline) {
-      await new Promise((done) => setTimeout(done, 25));
-      status = await jsonRequest<RuntimeStatus>(`${origin}/api/runtime-status`, { headers: authorization });
-    }
-    assert.deepEqual(status.body.sessions, [], "Fixture teardown must drain Agent turns before deleting data");
+    await waitUntil(
+      async () => (await jsonRequest<RuntimeStatus>(`${origin}/api/runtime-status`, { headers: authorization })).body.sessions,
+      (sessions) => sessions.length === 0,
+      { description: "Fixture teardown draining Agent turns before deleting data", describe: (sessions) => JSON.stringify(sessions) },
+    );
     await api.close();
     testApiOrigins.delete(root);
   }
@@ -563,6 +617,17 @@ async function startTestApi(
     server.close(() => done());
     server.closeAllConnections();
   }) });
+  // `/health` answers 503 `liveness: "starting"` until startup has finished (after waiting up to
+  // 3 s for it), and startup can take longer than that on a loaded host. Every other route waits
+  // for startup itself, so only a case asserting on `/health` would see it; return once startup
+  // is over either way, and let a failed startup surface in the case that caused it.
+  await waitUntil(async () => {
+    const response = await fetch(`${origin}/health`);
+    return { status: response.status, body: await response.json() as { liveness?: string } };
+  }, ({ body }) => body.liveness !== "starting", {
+    description: "API startup",
+    describe: ({ status, body }) => `${status} ${JSON.stringify(body)}`,
+  });
   return { origin };
 }
 
@@ -816,12 +881,40 @@ test("API health exposes details only with a valid token on both routes", async 
     }
     const response = await fetch(`${origin}${path}`, { headers: authorization });
     assert.equal(response.status, 200);
-    const health = await response.json() as { runner: RunnerHealth; workspace: unknown; sandboxNetwork: unknown; memoryGraph: string };
+    const health = await response.json() as { build?: unknown; runner: RunnerHealth; workspace: unknown; sandboxNetwork: unknown; memoryGraph: string };
     assert.equal(health.runner.platform, process.platform);
     assert.equal(health.runner.executionTimeoutMs, 60_000);
     assert.ok(health.workspace);
     assert.ok(health.sandboxNetwork);
     assert.equal(typeof health.memoryGraph, "string");
+    // This stack was not started by the packaged shell, so it has no build
+    // identity to report — and the response must not invent one.
+    assert.equal(health.build, undefined);
+  }
+});
+
+test("API health adds the packaged build identity only to the authenticated detail", async (context) => {
+  const root = resolve(process.cwd(), ".tmp", `api-health-build-${Date.now()}-${process.pid}`);
+  await mkdir(root, { recursive: true });
+  context.after(() => removeTestRoot(root));
+  const build = {
+    appVersion: "0.4.0",
+    repoCommit: "44d09cd6a1f69f3f0a5c0f70f0a3e6b5c2d1e0f9",
+    builtAt: "2026-11-30T18:26:01.000Z",
+    platform: "win32",
+  };
+  const { origin } = await startTestApi(context, root, undefined, { build });
+  for (const path of ["/health", "/api/health"]) {
+    // The liveness body is exactly what it was before this field existed:
+    // no build, no version, nothing an unauthenticated caller can fingerprint.
+    const anonymous = await fetch(`${origin}${path}`);
+    assert.equal(anonymous.status, 200);
+    assert.deepEqual(await anonymous.json(), { service: "sciencediscovery-api", liveness: "ok" });
+
+    const authenticated = await fetch(`${origin}${path}`, { headers: authorization });
+    assert.equal(authenticated.status, 200);
+    const health = await authenticated.json() as { build?: unknown };
+    assert.deepEqual(health.build, build);
   }
 });
 
@@ -1119,6 +1212,7 @@ test("a first start seeds the sample Session, and a later one does not repeat it
   await mkdir(root, { recursive: true });
   context.after(() => removeTestRoot(root));
   const { origin } = await startTestApi(context, root, undefined, { sampleSession: true });
+  await awaitBootTestBoot(origin, { sampleSession: true, sampleSessionTitle: "脓毒症内型评分聚类分析", sampleRoot: root });
 
   const projects = await jsonRequest<Project[]>(`${origin}/api/projects`, { headers: authorization });
   const sample = projects.body.find((project) => project.name === "示例项目");
@@ -1131,12 +1225,16 @@ test("a first start seeds the sample Session, and a later one does not repeat it
     headers: authorization,
   });
   assert.equal(runs.body.length, 1);
-  const files = await jsonRequest<{ path: string }[]>(`${origin}/api/sessions/${sessions.body[0]!.id}/files`, {
+  const files = await jsonRequest<{ path: string; provenance?: { origin?: string } }[]>(`${origin}/api/sessions/${sessions.body[0]!.id}/files`, {
     headers: authorization,
   });
   assert.ok(files.body.some((file) => file.path === "work/sensitivity_summary.md"));
   // The analysis's input travels with it, so the trace's steps can be followed.
   assert.ok(files.body.some((file) => file.path === "subspace_score_table.csv"));
+  // The listing reconciles the workspace against the provenance catalog; the
+  // input's uploaded origin has to survive that pass, or the transcript's
+  // first question opens without the attachment it was sent with.
+  assert.equal(files.body.find((file) => file.path === "subspace_score_table.csv")?.provenance?.origin, "upload");
   // 产物 is served from the catalog, so the seed has to publish the artifacts
   // too — the workspace files alone leave that tab empty.
   const outputs = await jsonRequest<{ artifact: { name: string }; version: { version: number } }[]>(
@@ -2281,11 +2379,25 @@ test("loadServerConfig uses safe local defaults", async (context) => {
   assert.equal(config.dataDir, tempRoot);
   assert.equal(config.paperPythonPath, resolve(config.dataDir, "envs/paper/bin/python"));
   assert.equal(config.runnerUrl, "http://127.0.0.1:4311");
-  assert.equal(config.gatewayIdleTimeoutMs, 240_000);
+  assert.equal(config.gatewayIdleTimeoutMs, 900_000);
   assert.equal(config.gatewayTurnTimeoutMs, 0);
   assert.equal(config.runnerExecTimeoutMs, 0);
   assert.equal(config.kernelIdleTimeoutMs, 0);
   assert.equal(config.permissionWaitTimeoutMs, 0);
+});
+
+test("the shipped gateway idle timeout is fifteen minutes wherever it is defined", () => {
+  // #1821: four minutes ended runs whose model call or tool step was silent but
+  // still working. The value is defined twice. The schema default seeds a new
+  // data directory; the agent constant is what an unset
+  // SCIENCE_AGENT_GATEWAY_IDLE_TIMEOUT_MS and a run created without an idle
+  // budget fall back to. Both are pinned here and tied to each other.
+  assert.equal(DEFAULT_SYSTEM_TIMEOUT_SETTINGS.gatewayIdleTimeoutMs, 900_000);
+  assert.equal(DEFAULT_AGENT_IDLE_TIMEOUT_MS, DEFAULT_SYSTEM_TIMEOUT_SETTINGS.gatewayIdleTimeoutMs);
+  assert.equal(
+    loadServerConfig({ ...CONFIGURED_TOKENS }).gatewayIdleTimeoutMs,
+    DEFAULT_SYSTEM_TIMEOUT_SETTINGS.gatewayIdleTimeoutMs,
+  );
 });
 
 test("loadServerConfig defaults the data directory to the repository data dir", () => {
@@ -2403,6 +2515,59 @@ test("creating a Project opens an implicit Session and refines its first-message
   });
   assert.equal(secondRun.status, 200);
   await secondRun.text();
+  assert.equal(namingModel.namingRequests.length, 1);
+});
+
+test("a Session named before its first run still gets the automatic title on that run", { tags: ["swarm:required"] }, async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `session-pre-run-name-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const namingModel = await startAutoNamingModel(context);
+  const { origin } = await startTestApi(context, tempRoot);
+  await createTestModel(origin, {
+    baseUrl: namingModel.baseUrl,
+    model: "auto-name-model",
+    name: "Auto name model",
+  });
+
+  const created = await jsonRequest<CreateProjectResponse>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Pre-run naming" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(created.response.status, 201);
+  const sessionId = created.body.firstSession.id;
+  // The message-first path (an Idea Tree research started from the composer)
+  // stores this same placeholder before any run exists. Reaching the state
+  // through the API is equivalent: the first run must still refine it.
+  const placeholder = fallbackSessionTitle(created.body.firstSession.createdAt);
+  const renamed = await jsonRequest<Session>(`${origin}/api/sessions/${sessionId}`, {
+    body: JSON.stringify({ title: placeholder }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "PATCH",
+  });
+  assert.equal(renamed.response.status, 200);
+  assert.equal(renamed.body.title, placeholder);
+
+  const firstMessage = "Analyze TP53 expression across the uploaded single-cell cohorts and compare conditions";
+  const run = await fetch(`${origin}/api/sessions/${sessionId}/messages`, {
+    body: JSON.stringify({ content: firstMessage }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(run.status, 200);
+  await run.text();
+
+  let named: Session | undefined;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const current = await jsonRequest<Session>(`${origin}/api/sessions/${sessionId}`, { headers: authorization });
+    if (current.body.title === AUTO_NAMING_STORED_TITLE) {
+      named = current.body;
+      break;
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
+  }
+  assert.equal(named?.title, AUTO_NAMING_STORED_TITLE);
   assert.equal(namingModel.namingRequests.length, 1);
 });
 
@@ -2867,7 +3032,7 @@ test("aggregateToolText preserves every textual tool-result block", () => {
   }), "first diagnostic\nPython execution timed out after 25 ms");
 });
 
-test("permission wait timeout and abort cancel only the abandoned request and emit its terminal state", async (context) => {
+test("permission wait timeout expires only the abandoned request, aborts cancel their own, and both emit one terminal state", async (context) => {
   const tempRoot = resolve(process.cwd(), ".tmp", `permission-timeout-${Date.now()}-${process.pid}`);
   await mkdir(tempRoot, { recursive: true });
   context.after(() => removeTestRoot(tempRoot));
@@ -2897,18 +3062,50 @@ test("permission wait timeout and abort cancel only the abandoned request and em
     runId: run.id,
     sessionId: session.id,
   };
+  // The timeout has to name the request, not only the duration: this string is
+  // what reaches the person who comes back to a failed turn, and "timed out"
+  // without "which question" is what made the turn read as a generic error
+  // (#1765, acceptance 3). Asserted part by part so a partial message fails.
   await assert.rejects(
     waitForPermissionDecision(store, pending.request, 10, undefined, runWait),
-    /Permission wait timed out after 10 ms: Query PubMed/,
+    (error: unknown) =>
+      error instanceof Error
+      && error.message.includes("Permission wait timed out after 10 ms")
+      && error.message.includes("connector pubmed")
+      && error.message.includes(pending.request.id)
+      && error.message.includes("Query PubMed"),
   );
+  // A wait that ran out is `expired`, not `cancelled`: nobody said no, so the
+  // record must not read as a refusal (#1765). The card keeps this state and
+  // the server refuses a decision made after it.
   const timedOut = store.getPermissionRequest(pending.request.id);
-  assert.equal(timedOut?.state, "cancelled");
+  assert.equal(timedOut?.state, "expired");
   assert.ok(timedOut?.decidedAt);
   assert.equal(events.filter((event) => event.type === "permission.resolved").length, 1);
-  assert.equal((await store.getSessionRun(session.id, run.id))?.status, "running");
+  // The run record must not name a wait that has not ended anything yet
+  // (#1765, acceptance 3). The expiry does not resume the run: it is about to
+  // throw, and the record is written by `executeAgentRun`'s `finally` when the
+  // run reaches its terminal status. Writing it here — at the moment the wait
+  // was given up on, while the run was still going — is what let a turn claim
+  // an ending it had not had, so this asserts the absence as deliberately as
+  // the old version asserted the presence.
+  const blockedRun = await store.getSessionRun(session.id, run.id);
+  assert.equal(blockedRun?.status, "blocked");
+  assert.equal(blockedRun?.endedOn, undefined);
+  // `blockedReason` is still the live field and still names the question; it is
+  // cleared when the run resumes, not when the wait times out.
+  assert.deepEqual(blockedRun?.blockedReason, { kind: "permission", requestId: pending.request.id });
   await assert.rejects(
     store.decidePermissionRequest(pending.request.id, "allow_once"),
-    /Permission request was already decided/,
+    /expired/,
+  );
+  // An expired question stays on screen, so a decision can still arrive for
+  // it — and it must refuse rather than grant. `allow_matching` is the
+  // dangerous one: it would write a Session-wide grant from a card whose run
+  // is already gone (#1765, W4).
+  await assert.rejects(
+    store.decidePermissionRequest(pending.request.id, "allow_matching"),
+    /expired/,
   );
 
   const aborted = await store.requestPermission(session.id, "connector", "arxiv", "Query arXiv");
@@ -2919,11 +3116,79 @@ test("permission wait timeout and abort cancel only the abandoned request and em
     waitForPermissionDecision(store, aborted.request, 0, controller.signal, runWait),
     (error: unknown) => error instanceof Error && error.name === "AbortError",
   );
+  // An aborted wait is a genuine cancellation — the run ended underneath the
+  // question — so it keeps that state rather than borrowing the timeout's.
   const abortedRequest = store.getPermissionRequest(aborted.request.id);
   assert.equal(abortedRequest?.state, "cancelled");
   assert.ok(abortedRequest?.decidedAt);
   assert.equal(events.filter((event) => event.type === "permission.resolved").length, 2);
-  assert.equal((await store.getSessionRun(session.id, run.id))?.status, "running");
+  // The abort does not resume the run either: the caller rethrows, and the
+  // status it ends in is written by the run loop, not by the wait. Neither exit
+  // writes an attribution, because neither of them ends the run here — that is
+  // the run loop's job, and only it knows the status the run actually reached.
+  const abortedRun = await store.getSessionRun(session.id, run.id);
+  assert.equal(abortedRun?.status, "blocked");
+  assert.equal(abortedRun?.endedOn, undefined);
+});
+
+/**
+ * A second path reaches the same outcome and needs the same guarantee: a
+ * request retired as `expired` by something else while this wait is still
+ * polling. Returning it instead of failing would let the caller read "deny" and
+ * carry on — the bug this whole change is about, one layer down (#1765).
+ */
+test("a request expired underneath a live wait ends the wait as a failure, not as a refusal", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `api-permission-expired-underneath-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const model = await store.createModel({
+    apiToken: "test-token",
+    baseUrl: "https://models.example.test/v1",
+    model: "test-model",
+    name: "Test model",
+  });
+  await store.replaceGlobalSettings({ modelId: model.id });
+  const project = await store.createProject("Permission expired underneath");
+  const session = await store.createSession(project.id, "Permission expired underneath");
+  const run = await store.createSessionRun({
+    prompt: "Wait for permission",
+    sessionId: session.id,
+    settingsSnapshot: store.resolveRuntimeSettings(session.id).effective,
+  });
+  await store.updateSessionRunStatus(session.id, run.id, "running", { startedAt: new Date().toISOString() });
+  const pending = await store.requestPermission(session.id, "code", "workspace-code", "Run Python", {
+    executionId: run.id,
+    waitTimeoutMs: 30_000,
+  });
+  if (pending.allowed) throw new Error("Expected a pending permission request");
+  const events: RunStreamEvent[] = [];
+  // Retire it from outside while the wait below is polling. An unlimited wait
+  // would never reach its own deadline, so only this other exit can end it —
+  // which is exactly the path under test.
+  const retiring = (async () => {
+    await delay(250);
+    await store.expirePendingPermissionRequest(pending.request.id);
+  })();
+  // The failure, not the record: `PermissionWaitExpiredError` is the class the
+  // run loop keys its attribution on, and the request it carries is what the
+  // terminal record names.
+  const failure = await waitForPermissionDecision(store, pending.request, 0, undefined, {
+    emit: (event) => { events.push(event); },
+    runId: run.id,
+    sessionId: session.id,
+  }).then(
+    (decided) => { throw new Error(`the wait resolved with ${decided.state} instead of failing`); },
+    (error: unknown) => error,
+  );
+  await retiring;
+  assert.ok(failure instanceof PermissionWaitExpiredError, `expected the expired failure, got ${String(failure)}`);
+  assert.equal(failure.request.id, pending.request.id);
+  assert.equal(failure.request.resource, "workspace-code");
+  // No resume was announced: the run is about to fail, and a `running` frame
+  // would be withdrawn one frame later.
+  assert.equal(events.filter((event) => event.type === "run.status" && event.status === "running").length, 0);
 });
 
 test("runtime-status Kernel teardown is authenticated and proxied to the Runner", async (context) => {
@@ -3201,16 +3466,16 @@ test("timeout settings drive live runs, runtime status, and persistent explainab
   assert.equal(runnerNotice, undefined);
   const activityUrl = `${origin}/api/sessions/${toolTimeoutSession.body.id}/agent-activity`;
   type Activity = { executions: Array<{ id: string; state: string }> };
-  let activity = await jsonRequest<Activity>(activityUrl, { headers: authorization });
-  assert.equal(activity.body.executions.length, 1);
-  const executionId = activity.body.executions[0]!.id;
-  assert.ok(["queued", "running"].includes(activity.body.executions[0]!.state));
+  const started = await jsonRequest<Activity>(activityUrl, { headers: authorization });
+  assert.equal(started.body.executions.length, 1);
+  const executionId = started.body.executions[0]!.id;
+  assert.ok(["queued", "running"].includes(started.body.executions[0]!.state));
   await writeFile(detachedReleasePath, "release");
-  const deadline = Date.now() + 10000;
-  while (activity.body.executions[0]?.state !== "completed" && Date.now() < deadline) {
-    await new Promise((done) => setTimeout(done, 25));
-    activity = await jsonRequest<Activity>(activityUrl, { headers: authorization });
-  }
+  const activity = await waitUntil(
+    () => jsonRequest<Activity>(activityUrl, { headers: authorization }),
+    ({ body }) => body.executions.length !== 1 || !["queued", "running"].includes(body.executions[0]!.state),
+    { description: "the released detached Shell finishing", describe: ({ body }) => JSON.stringify(body.executions) },
+  );
   assert.equal(activity.body.executions.length, 1);
   assert.equal(activity.body.executions[0]?.id, executionId);
   assert.equal(activity.body.executions[0]?.state, "completed");
@@ -3226,12 +3491,14 @@ test("timeout settings drive live runs, runtime status, and persistent explainab
   // and its notice was marked read. Drain the one bounded notification turn
   // before switching the shared fixture to a silent user request; otherwise
   // the cancellation assertion observes unrelated work.
-  const notificationDeadline = Date.now() + 10000;
-  let settled = await jsonRequest<RuntimeStatus>(`${origin}/api/runtime-status`, { headers: authorization });
-  while ((completionNotifications !== 1 || settled.body.sessions.length !== 0) && Date.now() < notificationDeadline) {
-    await new Promise((done) => setTimeout(done, 25));
-    settled = await jsonRequest<RuntimeStatus>(`${origin}/api/runtime-status`, { headers: authorization });
-  }
+  const settled = await waitUntil(
+    () => jsonRequest<RuntimeStatus>(`${origin}/api/runtime-status`, { headers: authorization }),
+    ({ body }) => completionNotifications === 1 && body.sessions.length === 0,
+    {
+      description: "the one completion notification turn draining",
+      describe: ({ body }) => `${completionNotifications} completion notification(s), live sessions ${JSON.stringify(body.sessions)}`,
+    },
+  );
   assert.equal(completionNotifications, 1);
   assert.deepEqual(settled.body.sessions, []);
   const successfulToolRuns = await jsonRequest<Array<{ automaticWake?: boolean }>>(
@@ -3317,8 +3584,13 @@ test("native MCP literature flow produces an audited cited summary", { tags: ["s
   const searchSchema = {
       additionalProperties: false,
       properties: {
+        // Keep the fixture equal to the server's advertised signature: when the
+        // catalog and the server disagree, readiness omits the tool as degraded
+        // and the model has nothing to call (#1892).
+        from_date: { maxLength: 10, minLength: 10, pattern: "^\\d{4}-\\d{2}-\\d{2}$", type: "string" },
         limit: { default: 5, maximum: 25, minimum: 1, type: "integer" },
         query: { maxLength: 500, minLength: 1, type: "string" },
+        to_date: { maxLength: 10, minLength: 10, pattern: "^\\d{4}-\\d{2}-\\d{2}$", type: "string" },
       },
       required: ["query"],
       type: "object",
@@ -3401,6 +3673,7 @@ test("native MCP literature flow produces an audited cited summary", { tags: ["s
     reload: async () => pubmedCatalog,
   };
   const { origin } = await startTestApi(context, tempRoot, mcpTransport);
+  await awaitBootTestBoot(origin, { connectors: ["pubmed"] });
   const model = await createTestModel(origin, {
     baseUrl: modelServer.baseUrl,
     model: "literature-test-model",
@@ -3568,7 +3841,9 @@ test("workbench search and Composer references use authenticated authoritative i
     method: "POST",
   });
   const upload = await fetch(`${origin}/api/sessions/${session.body.id}/files`, {
-    body: JSON.stringify({ content: "# Result\n", path: "reports/result.md" }),
+    // The body carries a word the name does not, so the request below can only
+    // be answered by the content pass the route wires up (F4).
+    body: JSON.stringify({ content: "# Result\nmembrane pressure rose 8%\n", path: "reports/result.md" }),
     headers: { ...authorization, "content-type": "application/json" },
     method: "POST",
   });
@@ -3584,6 +3859,18 @@ test("workbench search and Composer references use authenticated authoritative i
     { hasMore: search.body.hasMore, limit: search.body.limit, offset: search.body.offset, total: search.body.total },
     { hasMore: false, limit: 1, offset: 0, total: 1 },
   );
+
+  // A word from the file's body, absent from every name: this is the route-level
+  // proof that `cas: provenanceRecorder.cas` is wired. Deleting that line leaves
+  // every assertion above green and this one red, which is what the inline
+  // review asked for (F4).
+  const content = await jsonRequest<WorkbenchSearchResponse>(`${origin}/api/search?q=membrane`, {
+    headers: authorization,
+  });
+  assert.deepEqual(content.body.results.map((result) => result.kind), ["artifact"]);
+  assert.equal(content.body.results[0]?.path, "reports/result.md");
+  assert.equal(content.body.results[0]?.snippet, "membrane pressure rose 8%", "the body's line rides along");
+  assert.equal(content.body.total, 1);
 
   const catalog = await jsonRequest<ScientificArtifact[]>(
     `${origin}/api/projects/${project.body.id}/artifacts`,
@@ -3753,6 +4040,28 @@ test("running sessions accept queued runs and start them after the active run co
     "run.status",
     "run.started",
   ]);
+  // The post-persist snapshot frame rides after `run.started` and is the one
+  // event that names the persisted user message (`userMessageId`) — the
+  // desktop's leading row folds exactly on it, so the server side of the
+  // contract needs its own assertion here, not only the reducer's synthetic
+  // events. The frame exists only for runs the queue hand-off leads (the
+  // first run's wire, a fresh send, starts on `run.started` directly).
+  const secondEvents = (await listRunEvents(origin, session.body.id, second.body.id)).map((event) => event.event);
+  const startedAt = secondEvents.findIndex((event) => event.type === "run.started");
+  const namedFrames = secondEvents.filter(
+    (event): event is Extract<RunStreamEvent, { type: "run.status" }> => event.type === "run.status",
+  );
+  const namedFrame = namedFrames.find((event) => event.run?.userMessageId !== undefined);
+  assert.ok(startedAt >= 0, "the queued run started");
+  assert.ok(
+    namedFrame !== undefined && secondEvents.indexOf(namedFrame) > startedAt,
+    "the userMessageId snapshot frame is a run.status after run.started",
+  );
+  assert.equal(namedFrame?.status, "running");
+  const queuedMessage = (await jsonRequest<SessionDetail>(`${origin}/api/sessions/${session.body.id}`, { headers: authorization }))
+    .body.messages.find((message) => message.content === "Queue the second response.");
+  assert.ok(queuedMessage !== undefined, "the queued turn's question persisted");
+  assert.equal(namedFrame?.run?.userMessageId, queuedMessage.id, "the frame names the persisted question");
 });
 
 test("completed runs persist the assistant message identity used by hydrated timeline deduplication", { tags: ["swarm:required"] }, async (context) => {
@@ -4270,6 +4579,79 @@ test("an active run keeps its effective settings snapshot while later runs use u
   }
 });
 
+test("the raw SKILL.md, file delete and rename routes carry the revision they read", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `skill-raw-api-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const { origin } = await startTestApi(context, tempRoot);
+  const headers = { ...authorization, "content-type": "application/json" };
+
+  const created = await jsonRequest<SkillDetail>(`${origin}/api/skills`, {
+    body: JSON.stringify({
+      description: "A package the raw editor writes.",
+      instructions: "# Raw\n",
+      metadata: { version: "1.0.0" },
+      name: "raw-editor-skill",
+    }),
+    headers,
+    method: "POST",
+  });
+  assert.equal(created.response.status, 201);
+  const id = created.body.id;
+
+  // The editor reads the whole document, frontmatter included.
+  const markdown = await jsonRequest<{ content: string; revision: number }>(`${origin}/api/skills/${id}/skill-md`, {
+    headers: authorization,
+  });
+  assert.equal(markdown.response.status, 200);
+  assert.match(markdown.body.content, /name: raw-editor-skill/u);
+  assert.equal(markdown.body.revision, 1);
+
+  const written = await jsonRequest<SkillDetail>(`${origin}/api/skills/${id}/skill-md`, {
+    body: JSON.stringify({
+      content: "---\nname: raw-editor-skill\ndescription: Rewritten as raw text.\n---\n\n# Raw v2\n",
+      expectedRevision: 1,
+    }),
+    headers,
+    method: "PUT",
+  });
+  assert.equal(written.response.status, 200);
+  assert.equal(written.body.currentRevision, 2);
+  assert.equal(written.body.description, "Rewritten as raw text.");
+
+  const createdFile = await jsonRequest<SkillDetail>(`${origin}/api/skills/${id}/files/references%2Fnew.md`, {
+    body: JSON.stringify({ content: "# New\n", expectedRevision: 2 }),
+    headers,
+    method: "PUT",
+  });
+  assert.equal(createdFile.response.status, 200);
+  assert.deepEqual(createdFile.body.resources.map((item) => item.path), ["references/new.md"]);
+
+  const renamed = await jsonRequest<SkillDetail>(`${origin}/api/skills/${id}/files/references%2Fnew.md/rename`, {
+    body: JSON.stringify({ expectedRevision: 3, to: "references/renamed.md" }),
+    headers,
+    method: "POST",
+  });
+  assert.equal(renamed.response.status, 200);
+  assert.deepEqual(renamed.body.resources.map((item) => item.path), ["references/renamed.md"]);
+
+  // A delete that names the revision before the rename is a conflict, not a
+  // silent overwrite; the route the page retries with succeeds.
+  const stale = await fetch(`${origin}/api/skills/${id}/files/references%2Frenamed.md`, {
+    body: JSON.stringify({ expectedRevision: 3 }),
+    headers,
+    method: "DELETE",
+  });
+  assert.equal(stale.status, 409);
+  const deleted = await jsonRequest<SkillDetail>(`${origin}/api/skills/${id}/files/references%2Frenamed.md`, {
+    body: JSON.stringify({ expectedRevision: 4 }),
+    headers,
+    method: "DELETE",
+  });
+  assert.equal(deleted.response.status, 200);
+  assert.deepEqual(deleted.body.resources, []);
+});
+
 test("skill lifecycle APIs author, import, edit, select, audit impact, and delete safely", async (context) => {
   const tempRoot = resolve(process.cwd(), ".tmp", `skill-api-${Date.now()}-${process.pid}`);
   await mkdir(tempRoot, { recursive: true });
@@ -4486,6 +4868,52 @@ test("skill lifecycle APIs author, import, edit, select, audit impact, and delet
   const diff = await jsonRequest<ArtifactVersionDiff>(`${origin}/api/sessions/${session.body.id}/artifact-versions/${reportVersions.body[1]!.id}/diff`, { headers: authorization });
   assert.ok(diff.body.lines.some((line) => line.kind === "removed" && line.text === "Original value."));
   assert.ok(diff.body.lines.some((line) => line.kind === "added" && line.text === "Corrected value with units."));
+});
+
+test("a refused upload answers with the count and the package shape, not just the cap", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `skill-refusal-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const { origin } = await startTestApi(context, tempRoot);
+
+  const upload = (files: Record<string, Uint8Array>): FormData => {
+    const form = new FormData();
+    form.set("file", new Blob([Buffer.from(zipSync(files))], { type: "application/zip" }), "skills-main.zip");
+    return form;
+  };
+  const refusalOf = async (form: FormData): Promise<{
+    code?: string;
+    details?: { refusal?: unknown };
+    error?: string;
+    status: number;
+  }> => {
+    const response = await fetch(`${origin}/api/skills/import`, { body: form, headers: authorization, method: "POST" });
+    return { ...(await response.json() as { code?: string; details?: { refusal?: unknown }; error?: string }), status: response.status };
+  };
+
+  // A repository-wide ZIP reaches the entry cap first. The client cannot write
+  // "N 个条目，上限 500" from a sentence that only names the cap.
+  const repositoryZip: Record<string, Uint8Array> = {
+    "skills-main/SKILL.md": strToU8("---\nname: many\ndescription: Many entries.\n---\n\nBody.\n"),
+    "skills-main/alpha/SKILL.md": strToU8("---\nname: alpha\ndescription: One.\n---\n"),
+    "skills-main/beta/SKILL.md": strToU8("---\nname: beta\ndescription: Two.\n---\n"),
+  };
+  for (let index = 0; index < 498; index += 1) repositoryZip[`skills-main/references/${index}.md`] = strToU8("#");
+  const entries = await refusalOf(upload(repositoryZip));
+  assert.equal(entries.status, 413);
+  assert.equal(entries.code, "SKILL_PACKAGE_REFUSED");
+  assert.equal(entries.error, "Skill archive exceeds 500 entries");
+  assert.deepEqual(entries.details?.refusal, { actual: 501, cap: 500, limit: "entries", reason: "too-large" });
+
+  // Under the cap, the same repository ZIP fails the one-package shape: the
+  // skills sit in subdirectories and there is no SKILL.md at the root.
+  const shape = await refusalOf(upload({
+    "skills-main/alpha/SKILL.md": strToU8("---\nname: alpha\ndescription: One.\n---\n"),
+    "skills-main/beta/SKILL.md": strToU8("---\nname: beta\ndescription: Two.\n---\n"),
+  }));
+  assert.equal(shape.status, 400);
+  assert.equal(shape.code, "SKILL_PACKAGE_REFUSED");
+  assert.deepEqual(shape.details?.refusal, { reason: "missing-root" });
 });
 
 test("ART-001 a missing artifact version answers 404 on provenance and diff like content", async (context) => {
@@ -6312,6 +6740,62 @@ test("concurrent permission decisions serialize and return an authoritative conf
 });
 
 /**
+ * #1765: the expired card is deliberately left on screen, which makes a late
+ * decision reachable. The guarantee that has to hold is that such a decision
+ * grants nothing — `allow_matching` most of all, because it would write a
+ * Session-wide grant for a run that had already given up and so widen every
+ * later run. Proven on the real timeout path rather than a hand-set state.
+ */
+test("an expired request refuses every late decision and writes no grant", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `api-permission-expired-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const model = await store.createModel({
+    apiToken: "test-token",
+    baseUrl: "https://models.example.test/v1",
+    model: "test-model",
+    name: "Test model",
+  });
+  await store.replaceGlobalSettings({ modelId: model.id });
+  const project = await store.createProject("Permission expired");
+  const session = await store.createSession(project.id, "Permission expired");
+  const run = await store.createSessionRun({
+    prompt: "Wait for permission",
+    sessionId: session.id,
+    settingsSnapshot: store.resolveRuntimeSettings(session.id).effective,
+  });
+  await store.updateSessionRunStatus(session.id, run.id, "running", { startedAt: new Date().toISOString() });
+  const pending = await store.requestPermission(session.id, "code", "workspace-code", "Run Python", {
+    executionId: run.id,
+    waitTimeoutMs: 1500,
+  });
+  if (pending.allowed) throw new Error("Expected a pending permission request");
+  // The wait running out is what leaves the request `expired`.
+  await assert.rejects(
+    waitForPermissionDecision(store, pending.request, 10, undefined, {
+      emit: () => {},
+      runId: run.id,
+      sessionId: session.id,
+    }),
+    /Permission wait timed out/,
+  );
+
+  // Every answer, not just one: a card with three buttons is three ways in.
+  for (const decision of ["allow_once", "allow_matching", "deny"] as const) {
+    await assert.rejects(
+      store.decidePermissionRequest(pending.request.id, decision),
+      (error: unknown) => error instanceof PermissionRequestExpiredError,
+      `${decision} must be refused on an expired request`,
+    );
+  }
+  // The decisive assertion: no standing grant was written by any of them.
+  assert.deepEqual(store.listPermissionGrants(), [], "an expired request must not write a Session-wide grant");
+  assert.equal(store.getPermissionRequest(pending.request.id)?.state, "expired");
+});
+
+/**
  * A model that runs Python through run_shell twice and then answers. Both calls are governed
  * `code` privileges, so the pair is what an approval-mode switch made between
  * them has to act on. `pauseBeforeSecondCall` holds the second turn until the
@@ -6516,6 +7000,240 @@ test("switching to always-allow during a run stops asking for the tool calls tha
     idleSwitch?.type === "session.approval_mode.changed" ? idleSwitch.approvalMode : undefined,
     "ask_for_dangerous",
   );
+});
+
+test("a run whose authorization wait expires fails with the question named instead of finishing", async (context) => {
+  // The acceptance criterion for #1765, end to end: nobody answers, so the run
+  // must stop and say what it stopped on.
+  //
+  // The loop this pins closed is worth stating, because every part of it was
+  // individually reasonable: the wait throws, `ToolRegistry.executeRegistered`
+  // turns any thrown tool into an `isError` result, the model reads "denied"
+  // and keeps working, and the run reaches `completed` — a finished turn that
+  // reports work it never did, under a transcript claiming it ended on an
+  // unanswered question. The error is marked fatal so it escapes that absorber;
+  // this asserts the consequence rather than the mechanism.
+  const tempRoot = resolve(process.cwd(), ".tmp", `api-permission-wait-expiry-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  // Short enough to keep the case quick, long enough that the request is still
+  // pending when the wait starts polling.
+  const { origin } = await startTestApi(context, tempRoot, undefined, { permissionWaitTimeoutMs: 400 });
+  const fixture = await startTwoPythonCallModel(context);
+  const model = await createTestModel(origin, {
+    baseUrl: fixture.baseUrl,
+    model: "approval-toggle-model",
+    name: "Approval toggle model",
+  });
+  const project = await jsonRequest<Project>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Permission wait expiry" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const session = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    body: JSON.stringify({ approvalMode: "ask_for_dangerous", modelId: model.id, title: "Wait expiry" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const run = await fetch(`${origin}/api/sessions/${session.body.id}/messages`, {
+    body: JSON.stringify({ content: "Run two Python steps." }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.ok(run.body);
+  // Nothing decides the request: the whole point is that nobody answers.
+  const reader = run.body.getReader();
+  const decoder = new TextDecoder();
+  let stream = "";
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    stream += decoder.decode(chunk.value, { stream: true });
+  }
+  stream += decoder.decode();
+  const events = parseSseEvents(stream);
+  const diagnostics = sseDiagnostics(events);
+
+  // The run ends. `run.completed` here would be the bug: the Python step never
+  // ran, so a completed turn would report work that did not happen.
+  assert.ok(
+    events.some((event) => event.type === "run.failed"),
+    `the run must fail rather than finish — ${diagnostics}`,
+  );
+  assert.ok(
+    !events.some((event) => event.type === "run.completed"),
+    `an unanswered authorization must not end in run.completed — ${diagnostics}`,
+  );
+  // The failure is attributed to the wait rather than to a generic failure, so
+  // the sentence the reader gets names the limit and the way out.
+  const failed = events.find((event) => event.type === "run.failed");
+  assert.equal(failed?.errorCode, "timeout", `failure code — ${diagnostics}`);
+  assert.match(String(failed?.error), /permission wait timed out after \d+ ms/i);
+
+  // The tool began and then stopped at the authorization, so it must never
+  // complete: `tool.started` is expected — the request is raised from inside the
+  // tool — while `tool.completed` and `tool.output` are the two records that
+  // would mean the command actually ran. The distinction is the whole point:
+  // the run stopped at the question rather than working around it.
+  assert.equal(
+    events.filter((event) => event.type === "tool.completed" || event.type === "tool.output").length,
+    0,
+    `the tool may not run past the authorization it never got — ${diagnostics}`,
+  );
+  assert.equal(
+    events.filter((event) => event.type === "permission.required").length,
+    1,
+    `exactly one question was asked — ${diagnostics}`,
+  );
+
+  // The persisted record carries the attribution, and carries it only now —
+  // the terminal transition — which is what makes the transcript's sentence
+  // true rather than a claim written while the run was still going.
+  const runId = events.find((event) => event.type === "run.started")?.runId as string | undefined;
+  assert.ok(runId, `the run must name itself — ${diagnostics}`);
+  const runs = await jsonRequest<Array<{ endedOn?: Record<string, unknown>; error?: string; id: string; status: string }>>(
+    `${origin}/api/sessions/${session.body.id}/runs`,
+    { headers: authorization },
+  );
+  const stored = runs.body.find((candidate) => candidate.id === runId);
+  assert.ok(stored, `the run must be persisted — ${diagnostics}`);
+  assert.equal(stored.status, "failed", `persisted run status — ${diagnostics}`);
+  assert.deepEqual(stored.endedOn, {
+    action: "code",
+    kind: "permission",
+    outcome: "expired",
+    requestId: stored.endedOn?.requestId,
+    resource: "workspace-code",
+    waitTimeoutMs: 400,
+  });
+  assert.equal(typeof stored.endedOn?.requestId, "string");
+
+  // And the question itself is retired rather than withdrawn: the card stays in
+  // the transcript as the record of what was asked, and refuses late answers.
+  const requests = await jsonRequest<Array<{ state: string }>>(
+    `${origin}/api/permission-requests?sessionId=${session.body.id}`,
+    { headers: authorization },
+  );
+  assert.equal(requests.body.length, 1, `one authorization was asked — ${diagnostics}`);
+  assert.equal(requests.body[0]?.state, "expired");
+});
+
+test("the JiuwenSwarm backend ends the run on an expired authorization too", { tags: ["swarm:required"] }, async (context) => {
+  // The case above proves the native loop. This one proves the *default*
+  // backend, and it exists because proving only the first was wrong (#1765).
+  //
+  // The native loop absorbs a tool failure in the tool registry, so marking the
+  // error fatal was enough there. JiuwenSwarm has two more absorbers of its
+  // own, both of which turn a failure into data the model continues from:
+  // `answerApproval` answered an expired wait with "deny" — a *decision*, so the
+  // adapter resumed and the run could still complete — and the bridge's
+  // dispatch catch rewrote any rejection into a TOOL_DISPATCH_FAILED result.
+  // Neither reads the registry's marker. A fix verified on the native loop alone
+  // therefore left the shipped configuration behaving exactly as the bug
+  // described, which is what this pins.
+  //
+  // Declaring `swarm:required` is what puts this case on that backend: the
+  // shared runner exports SCIENCE_AGENT_EXECUTOR for the group that declares it.
+  const tempRoot = resolve(process.cwd(), ".tmp", `api-swarm-permission-wait-expiry-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  // Short enough to keep the case quick; the request is raised from inside the
+  // tool, so it is already pending when the wait begins polling.
+  const { origin } = await startTestApi(context, tempRoot, undefined, { permissionWaitTimeoutMs: 400 });
+  const fixture = await startTwoPythonCallModel(context);
+  const model = await createTestModel(origin, {
+    baseUrl: fixture.baseUrl,
+    model: "approval-toggle-model",
+    name: "Approval toggle model",
+  });
+  const project = await jsonRequest<Project>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Swarm permission wait expiry" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const session = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    body: JSON.stringify({ approvalMode: "ask_for_dangerous", modelId: model.id, title: "Swarm wait expiry" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const run = await fetch(`${origin}/api/sessions/${session.body.id}/messages`, {
+    body: JSON.stringify({ content: "Run two Python steps." }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.ok(run.body);
+  // Nobody answers: that is the condition under test, not an oversight.
+  const reader = run.body.getReader();
+  const decoder = new TextDecoder();
+  let stream = "";
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    stream += decoder.decode(chunk.value, { stream: true });
+  }
+  stream += decoder.decode();
+  const events = parseSseEvents(stream);
+  const diagnostics = sseDiagnostics(events);
+
+  // `run.completed` is the bug this whole change is about: the Python step never
+  // ran, so a completed turn is a report of work that did not happen.
+  assert.ok(
+    events.some((event) => event.type === "run.failed"),
+    `the run must fail rather than finish on JiuwenSwarm — ${diagnostics}`,
+  );
+  assert.ok(
+    !events.some((event) => event.type === "run.completed"),
+    `an unanswered authorization must not end in run.completed — ${diagnostics}`,
+  );
+  // Same attribution as the native loop, from the same thrown error: the answer
+  // is not "cancelled" (the run was not torn down) and not a tool result.
+  const failed = events.find((event) => event.type === "run.failed");
+  assert.equal(failed?.errorCode, "timeout", `failure code — ${diagnostics}`);
+  assert.match(String(failed?.error), /permission wait timed out after \d+ ms/i);
+
+  // The tool stopped at the question. `tool.started` is expected — the request
+  // is raised from inside the call — while `tool.completed` and `tool.output`
+  // are the records that would mean the command actually ran.
+  assert.equal(
+    events.filter((event) => event.type === "tool.completed" || event.type === "tool.output").length,
+    0,
+    `the tool may not run past the authorization it never got — ${diagnostics}`,
+  );
+  assert.equal(
+    events.filter((event) => event.type === "permission.required").length,
+    1,
+    `exactly one question was asked — ${diagnostics}`,
+  );
+
+  // Persisted at the terminal transition, and naming what it stopped on. This
+  // is the half that `answerApproval` answering "deny" used to erase: with a
+  // decision recorded, the run reached its own ending and never wrote this.
+  const runId = events.find((event) => event.type === "run.started")?.runId as string | undefined;
+  assert.ok(runId, `the run must name itself — ${diagnostics}`);
+  const runs = await jsonRequest<Array<{ endedOn?: Record<string, unknown>; error?: string; id: string; status: string }>>(
+    `${origin}/api/sessions/${session.body.id}/runs`,
+    { headers: authorization },
+  );
+  const stored = runs.body.find((candidate) => candidate.id === runId);
+  assert.ok(stored, `the run must be persisted — ${diagnostics}`);
+  assert.equal(stored.status, "failed", `persisted run status — ${diagnostics}`);
+  assert.deepEqual(stored.endedOn, {
+    action: "code",
+    kind: "permission",
+    outcome: "expired",
+    requestId: stored.endedOn?.requestId,
+    resource: "workspace-code",
+    waitTimeoutMs: 400,
+  });
+  assert.equal(typeof stored.endedOn?.requestId, "string");
+
+  // Retired, not withdrawn: the card stays as the record of what was asked.
+  const requests = await jsonRequest<Array<{ state: string }>>(
+    `${origin}/api/permission-requests?sessionId=${session.body.id}`,
+    { headers: authorization },
+  );
+  assert.equal(requests.body.length, 1, `one authorization was asked — ${diagnostics}`);
+  assert.equal(requests.body[0]?.state, "expired");
 });
 
 test("switching to ask during a run stops the tool calls that follow for approval", { tags: ["swarm:required"] }, async (context) => {
@@ -7876,6 +8594,257 @@ test("provider REST discovers models, reports upstream failure, and keeps manual
   assert.doesNotMatch(await readFile(resolve(tempRoot, "catalog.sqlite"), "utf8"), /provider-secret-must-stay-write-only|zhipu-token/);
 });
 
+test("the draft connection probe asks the endpoint without saving a provider or a model", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `draft-connection-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+
+  const received: Array<{ authorization?: string; url?: string }> = [];
+  const upstream = createHttpServer(async (request, response) => {
+    received.push({ authorization: request.headers.authorization, url: request.url });
+    for await (const chunk of request) {
+      void chunk;
+    }
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/v1/chat/completions") {
+      response.writeHead(200);
+      response.end(JSON.stringify({
+        choices: [{ finish_reason: "stop", message: { content: "OK", role: "assistant" } }],
+        usage: { completion_tokens: 1, prompt_tokens: 1, total_tokens: 2 },
+      }));
+      return;
+    }
+    if (request.url === "/v1/models") {
+      response.writeHead(200);
+      response.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    response.writeHead(404);
+    response.end(JSON.stringify({ error: "not found" }));
+  });
+  await new Promise<void>((resolveListen) => upstream.listen(0, "127.0.0.1", resolveListen));
+  context.after(() => new Promise<void>((resolveClose) => upstream.close(() => resolveClose())));
+  const upstreamOrigin = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
+
+  const { origin } = await startTestApi(context, tempRoot);
+  const draft = {
+    apiToken: "draft-probe-secret",
+    baseUrl: `${upstreamOrigin}/v1`,
+    model: "draft-model",
+    name: "Draft gateway",
+    proxyPolicy: "none",
+  };
+  const post = <T>(body: unknown) => jsonRequest<T>(
+    `${origin}/api/providers/test-connection`,
+    { body: JSON.stringify(body), headers: { ...authorization, "content-type": "application/json" }, method: "POST" },
+  );
+
+  // Consent stays explicit, exactly like `POST /api/models/:id/test`, and a
+  // refused probe never reaches the provider or the store.
+  const withoutConsent = await post<ApiError>(draft);
+  assert.equal(withoutConsent.response.status, 400);
+  assert.equal(received.length, 0, "a probe without consent contacts nobody");
+
+  const withEmptyModel = await post<ApiError>({ ...draft, model: "  " });
+  assert.equal(withEmptyModel.response.status, 400);
+  assert.equal(received.length, 0, "a probe without a model name contacts nobody");
+
+  // Malformed input is a client error classified by this route, never an
+  // unclassified TypeError from trim()/validateLiveProvider/normalizeApiToken.
+  const nonStringModel = await post<ApiError>({ ...draft, consent: true, model: 5 });
+  assert.equal(nonStringModel.response.status, 400);
+  const overLongModel = await post<ApiError>({ ...draft, consent: true, model: "m".repeat(513) });
+  assert.equal(overLongModel.response.status, 400);
+  const nonStringName = await post<ApiError>({ ...draft, consent: true, name: 5 });
+  assert.equal(nonStringName.response.status, 400);
+  const nonStringToken = await post<ApiError>({ ...draft, consent: true, apiToken: 5 });
+  assert.equal(nonStringToken.response.status, 400);
+  const nonBooleanTokenOptional = await post<ApiError>({ ...draft, consent: true, tokenOptional: "yes" });
+  assert.equal(nonBooleanTokenOptional.response.status, 400);
+  const invalidProtocol = await post<ApiError>({ ...draft, consent: true, apiProtocol: "bogus" });
+  assert.equal(invalidProtocol.response.status, 400);
+  assert.equal(received.length, 0, "malformed draft fields are rejected before contacting the provider");
+
+  const providersBefore = await jsonRequest<{ providers: ModelProvider[] }>(`${origin}/api/providers`, { headers: authorization });
+  const modelsBefore = await jsonRequest<ModelProfile[]>(`${origin}/api/models`, { headers: authorization });
+
+  const tested = await post<ModelConnectivityTestResult>({ ...draft, consent: true });
+  assert.equal(tested.response.status, 200);
+  assert.equal(tested.body.category, "ok");
+  assert.equal(tested.body.ok, true);
+  assert.equal(received.length, 1);
+  assert.equal(received[0]?.authorization, "Bearer draft-probe-secret", "the body's key is what the probe sends");
+  assert.equal(received[0]?.url, "/v1/chat/completions");
+  assert.doesNotMatch(JSON.stringify(tested.body), /draft-probe-secret/);
+
+  // A local endpoint opts out of a key; the probe must honour that the same
+  // way the saved-profile test does.
+  const tokenOptional = await post<ModelConnectivityTestResult>({ ...draft, apiToken: undefined, consent: true, tokenOptional: true });
+  assert.equal(tokenOptional.response.status, 200);
+  assert.equal(tokenOptional.body.ok, true);
+  assert.equal(received.at(-1)?.authorization, undefined);
+
+  // Without a key and without the opt-out, the probe reports the missing token
+  // locally instead of dispatching a request.
+  const missingToken = await post<ModelConnectivityTestResult>({ ...draft, apiToken: undefined, consent: true });
+  assert.equal(missingToken.response.status, 200);
+  assert.equal(missingToken.body.category, "missing_token");
+  assert.equal(received.length, 2);
+
+  // Nothing the probe used reached the catalog: both reads answer exactly what
+  // they answered before it ran, which is what makes a closed dialog harmless.
+  const providersAfter = await jsonRequest<{ providers: ModelProvider[] }>(`${origin}/api/providers`, { headers: authorization });
+  const modelsAfter = await jsonRequest<ModelProfile[]>(`${origin}/api/models`, { headers: authorization });
+  assert.deepEqual(providersAfter.body, providersBefore.body);
+  assert.deepEqual(modelsAfter.body, modelsBefore.body);
+  assert.doesNotMatch(JSON.stringify(providersAfter.body), /draft-probe-secret/);
+
+  // F1: a draft that names the same endpoint as a saved provider must not
+  // rotate that provider's key or rewrite its record. The saved key is the one
+  // the next request to the endpoint has to carry.
+  const saved = await jsonRequest<ModelProvider>(`${origin}/api/providers`, {
+    body: JSON.stringify({
+      apiToken: "saved-provider-secret",
+      baseUrl: `${upstreamOrigin}/v1`,
+      name: "Saved gateway",
+      proxyPolicy: "none",
+    }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(saved.response.status, 201);
+  const savedProvidersBefore = await jsonRequest<{ providers: ModelProvider[] }>(`${origin}/api/providers`, { headers: authorization });
+  const savedModelsBefore = await jsonRequest<ModelProfile[]>(`${origin}/api/models`, { headers: authorization });
+
+  const draftOverSaved = await post<ModelConnectivityTestResult>({
+    ...draft,
+    apiToken: "draft-probe-secret",
+    consent: true,
+    name: "Draft over saved",
+  });
+  assert.equal(draftOverSaved.body.ok, true);
+  assert.deepEqual(
+    await jsonRequest<{ providers: ModelProvider[] }>(`${origin}/api/providers`, { headers: authorization }).then((answer) => answer.body),
+    savedProvidersBefore.body,
+    "a draft probe does not rewrite a provider with the same endpoint",
+  );
+  assert.deepEqual(
+    await jsonRequest<ModelProfile[]>(`${origin}/api/models`, { headers: authorization }).then((answer) => answer.body),
+    savedModelsBefore.body,
+    "a draft probe adds no profile",
+  );
+  const savedListing = await jsonRequest<ProviderModelList>(`${origin}/api/providers/${saved.body.id}/models`, { headers: authorization });
+  assert.equal(savedListing.response.status, 200);
+  assert.equal(
+    received.at(-1)?.authorization,
+    "Bearer saved-provider-secret",
+    "the saved provider still uses its own key after the draft probe",
+  );
+  assert.doesNotMatch(JSON.stringify(savedProvidersBefore.body), /draft-probe-secret/);
+  assert.doesNotMatch(JSON.stringify(savedListing.body), /draft-probe-secret/);
+});
+
+test("the draft probe uses the catalog's wire variant, so a passing probe matches the saved profile", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `draft-variant-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const catalogPath = resolve(tempRoot, "packaged/models-dev.json");
+  await mkdir(resolve(tempRoot, "packaged"), { recursive: true });
+  // The Moonshot preset says `deepseek`; the catalog's explicit contract for
+  // Kimi K3 says `kimi-k3`. A saved profile takes the catalog value.
+  await writeFile(catalogPath, JSON.stringify({
+    fetchedAt: "2026-08-26T00:00:00.000Z",
+    payload: {
+      "moonshotai-cn": {
+        api: "https://api.moonshot.cn/v1",
+        doc: "https://platform.moonshot.cn/docs",
+        id: "moonshotai-cn",
+        models: {
+          "kimi-k3": { id: "kimi-k3", limit: { context: 262_144 }, name: "Kimi K3", reasoning: true },
+        },
+      },
+    },
+    sourceUrl: "https://models.dev/api.json",
+  }), "utf8");
+
+  const bodies: string[] = [];
+  const upstream = createHttpServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/v1/chat/completions") {
+      bodies.push(body);
+      response.writeHead(200);
+      response.end(JSON.stringify({
+        choices: [{ finish_reason: "stop", message: { content: "OK", role: "assistant" } }],
+        usage: { completion_tokens: 1, prompt_tokens: 1, total_tokens: 2 },
+      }));
+      return;
+    }
+    response.writeHead(404);
+    response.end(JSON.stringify({ error: "not found" }));
+  });
+  await new Promise<void>((resolveListen) => upstream.listen(0, "127.0.0.1", resolveListen));
+  context.after(() => new Promise<void>((resolveClose) => upstream.close(() => resolveClose())));
+  const upstreamOrigin = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
+
+  const { origin } = await startTestApi(context, tempRoot, undefined, { modelCatalogPath: catalogPath });
+  const draft = {
+    apiToken: "catalog-variant-secret",
+    baseUrl: `${upstreamOrigin}/v1`,
+    consent: true,
+    model: "kimi-k3",
+    name: "Moonshot draft",
+    presetId: "moonshot",
+    proxyPolicy: "none",
+  };
+  const probe = await jsonRequest<ModelConnectivityTestResult>(`${origin}/api/providers/test-connection`, {
+    body: JSON.stringify(draft),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(probe.response.status, 200);
+  assert.equal(probe.body.ok, true);
+  assert.equal(bodies.length, 1);
+  const probeBody = JSON.parse(bodies[0]!) as Record<string, unknown>;
+  // The old probe used the preset variant and sent `thinking: {type:"disabled"}`.
+  assert.equal("thinking" in probeBody, false, "the probe uses the catalog's kimi-k3 variant");
+  assert.equal(probeBody.model, "kimi-k3");
+
+  const provider = await jsonRequest<ModelProvider>(`${origin}/api/providers`, {
+    body: JSON.stringify({
+      apiToken: draft.apiToken,
+      baseUrl: draft.baseUrl,
+      name: draft.name,
+      presetId: draft.presetId,
+      proxyPolicy: draft.proxyPolicy,
+    }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(provider.response.status, 201);
+  assert.equal(provider.body.apiVariant, "deepseek");
+  const profile = await jsonRequest<ModelProfile>(`${origin}/api/providers/${provider.body.id}/models`, {
+    body: JSON.stringify({ model: "kimi-k3" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(profile.response.status, 201);
+  assert.equal(profile.body.apiVariant, "kimi-k3", "the saved profile takes the catalog's variant");
+
+  const savedTest = await jsonRequest<ModelConnectivityTestResult>(`${origin}/api/models/${profile.body.id}/test`, {
+    body: JSON.stringify({ consent: true }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(savedTest.response.status, 200);
+  assert.equal(savedTest.body.ok, true);
+  assert.equal(bodies.length, 2);
+  // The probe and the saved profile's own test send the same wire body, which
+  // is what makes the 保存 shortcut honest for catalog-overridden models.
+  assert.deepEqual(JSON.parse(bodies[1]!), probeBody);
+});
+
 test("model registry persists multiple profiles and assigns them per session", async (context) => {
   const tempRoot = resolve(process.cwd(), ".tmp", `models-${Date.now()}-${process.pid}`);
   await mkdir(tempRoot, { recursive: true });
@@ -7996,6 +8965,7 @@ test("model registry persists multiple profiles and assigns them per session", a
   assert.equal(missingTokenRun.status, 200);
   const missingTokenStream = await missingTokenRun.text();
   assert.match(missingTokenStream, /"type":"run.failed"/);
+  assert.match(missingTokenStream, /"errorCode":"model-credential-missing"/);
   assert.match(missingTokenStream, /saved API token/);
   const unchanged = await jsonRequest<SessionDetail>(`${origin}/api/sessions/${review.body.id}`, { headers: authorization });
   assert.equal(unchanged.body.messages.length, 0);
@@ -8248,6 +9218,89 @@ test("WSP-003 rejects traversal upload paths and leaves the host untouched", asy
     "outside.txt",
   );
   await assert.rejects(stat(workspaceOutside), { code: "ENOENT" });
+});
+
+test("a case-only upload or file write is refused before changing the workspace", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `wsp-artifact-case-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const { origin } = await startTestApi(context, tempRoot);
+  const model = await createTestModel(origin);
+  const project = await jsonRequest<Project>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Artifact case upload" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const session = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    body: JSON.stringify({ modelId: model.id, title: "Artifact case upload" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(session.response.status, 201);
+  const upload = (name: string, content: string, conflict?: string) => {
+    const form = new FormData();
+    form.append("files", new Blob([content]), name);
+    return jsonRequest<WorkspaceUploadResult>(
+      `${origin}/api/sessions/${session.body.id}/workspace/upload${conflict ? `?conflict=${conflict}` : ""}`,
+      { body: form, headers: authorization, method: "POST" },
+    );
+  };
+  const first = await upload("report.md", "original\n");
+  assert.equal(first.response.status, 201);
+  assert.equal(first.body.uploaded[0]?.status, "created");
+
+  const projectArtifacts = () => jsonRequest<ScientificArtifact[]>(`${origin}/api/projects/${project.body.id}/artifacts`, { headers: authorization });
+  const versions = (artifactId: string) => jsonRequest<ScientificArtifactVersion[]>(
+    `${origin}/api/sessions/${session.body.id}/artifacts/${artifactId}/versions`, { headers: authorization });
+  const originalArtifact = (await projectArtifacts()).body[0]!;
+  const originalVersions = await versions(originalArtifact.id);
+  assert.equal(originalVersions.body.length, 1);
+  const originalVersion = originalVersions.body[0]!;
+
+  // On a case-insensitive host ?conflict=overwrite would replace report.md
+  // before the catalog guard ran. The preflight must fail this entry first and
+  // leave the file, the Artifact size and its version untouched.
+  const refusedUpload = await upload("REPORT.md", "replacement\n", "overwrite");
+  assert.equal(refusedUpload.response.status, 201);
+  assert.equal(refusedUpload.body.uploaded[0]?.status, "failed");
+  assert.match(refusedUpload.body.errors[0]?.error ?? "", /ARTIFACT_NAME_COLLISION/);
+  assert.equal(await (await fetch(`${origin}/api/sessions/${session.body.id}/file?path=report.md`, { headers: authorization })).text(), "original\n");
+  assert.deepEqual((await jsonRequest<WorkspaceFile[]>(`${origin}/api/sessions/${session.body.id}/files`, { headers: authorization })).body.map((file) => file.path), ["report.md"]);
+
+  const afterUploadArtifacts = await projectArtifacts();
+  assert.deepEqual(afterUploadArtifacts.body.map((artifact) => artifact.id), [originalArtifact.id]);
+  const afterUploadVersions = await versions(originalArtifact.id);
+  assert.deepEqual(afterUploadVersions.body.map((version) => [version.id, version.version, version.content]), [[originalVersion.id, 1, originalVersion.content]]);
+
+  const refusedWrite = await jsonRequest<{ code?: string; error?: string }>(`${origin}/api/sessions/${session.body.id}/files`, {
+    body: JSON.stringify({ content: "replacement\n", path: "REPORT.md" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(refusedWrite.response.status, 409);
+  assert.equal(refusedWrite.body.code, "ARTIFACT_NAME_COLLISION");
+  assert.match(refusedWrite.body.error ?? "", /report\.md/);
+  assert.equal(await (await fetch(`${origin}/api/sessions/${session.body.id}/file?path=report.md`, { headers: authorization })).text(), "original\n");
+  assert.deepEqual((await jsonRequest<WorkspaceFile[]>(`${origin}/api/sessions/${session.body.id}/files`, { headers: authorization })).body.map((file) => file.path), ["report.md"]);
+  const afterWriteArtifacts = await projectArtifacts();
+  assert.deepEqual(afterWriteArtifacts.body.map((artifact) => artifact.id), [originalArtifact.id]);
+  assert.deepEqual((await versions(originalArtifact.id)).body.map((version) => [version.id, version.version, version.content]), [[originalVersion.id, 1, originalVersion.content]]);
+
+  // createArtifactVersion trims the stored name; the route preflight must trim
+  // too, or trailing whitespace (ignored by Windows on disk) would write first
+  // and only then hit the catalog guard.
+  const spacedWrite = await jsonRequest<{ code?: string; error?: string }>(`${origin}/api/sessions/${session.body.id}/files`, {
+    body: JSON.stringify({ content: "spaced replacement\n", path: "REPORT.md " }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(spacedWrite.response.status, 409);
+  assert.equal(spacedWrite.body.code, "ARTIFACT_NAME_COLLISION");
+  assert.match(spacedWrite.body.error ?? "", /report\.md/);
+  assert.equal(await (await fetch(`${origin}/api/sessions/${session.body.id}/file?path=report.md`, { headers: authorization })).text(), "original\n");
+  assert.deepEqual((await jsonRequest<WorkspaceFile[]>(`${origin}/api/sessions/${session.body.id}/files`, { headers: authorization })).body.map((file) => file.path), ["report.md"]);
+  assert.deepEqual((await projectArtifacts()).body.map((artifact) => artifact.id), [originalArtifact.id]);
+  assert.deepEqual((await versions(originalArtifact.id)).body.map((version) => [version.id, version.version, version.content]), [[originalVersion.id, 1, originalVersion.content]]);
 });
 
 test("WSP-004 a reserved device name in an upload answers 400 and names the file", async (context) => {
@@ -9526,10 +10579,19 @@ test("memory query and provenance routes forward complete success contracts", { 
     memoryGraph: { url: `http://127.0.0.1:${(sidecar.address() as AddressInfo).port}`, internalToken: "test" },
   });
   await new Promise<void>((done) => api.listen(0, "127.0.0.1", done));
+  // One hook, in teardown order: node:test skips the remaining `after` hooks of
+  // a test once one of them throws, so a failed rm used to leave the API
+  // listening and hang the group. Stop the API first (it owns the fire-and-forget
+  // evolution-store writes into `root`), then the sidecar, then retry the rm —
+  // and keep the last two in `finally`, so a server that refuses to close still
+  // cannot leave the sidecar and the data root behind.
   context.after(async () => {
-    await closeApiServer(api);
-    await new Promise<void>((done) => sidecar.close(() => done()));
-    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+    try {
+      await closeApiServer(api);
+    } finally {
+      if (sidecar.listening) await new Promise<void>((done) => sidecar.close(() => done()));
+      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
   });
   const origin = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
   const headers = { ...authorization, "content-type": "application/json" };
@@ -9603,6 +10665,180 @@ test("memory query and provenance routes forward complete success contracts", { 
   assert.equal(calls.some((call) => call.path === "/query/artifact-provenance"), true);
 });
 
+test("memory delete route deletes one named record without invoking cleanup", { id: "memory-delete-http-contract" }, async (context) => {
+  const root = resolve(process.cwd(), ".tmp", `memory-delete-contract-${randomUUID()}`);
+  await mkdir(root, { recursive: true });
+  const calls: Array<{ method: string; path: string; body?: Record<string, unknown> }> = [];
+  const sidecar = createHttpServer((request, response) => {
+    let raw = "";
+    request.on("data", (chunk) => { raw += chunk; });
+    request.on("end", () => {
+      const url = new URL(request.url ?? "/", "http://sidecar.test");
+      let body: Record<string, unknown> | undefined;
+      if (raw) {
+        try { body = JSON.parse(raw) as Record<string, unknown>; } catch { body = undefined; }
+      }
+      calls.push({ method: request.method ?? "", path: url.pathname, ...(body ? { body } : {}) });
+      if (url.pathname === "/delete/node" && body?.node_id === "missing") {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end(JSON.stringify({ detail: { code: "node_not_found", message: "absent" } }));
+        return;
+      }
+      if (url.pathname === "/delete/node" && body?.node_id === "refused") {
+        response.writeHead(400, { "content-type": "application/json" });
+        response.end(JSON.stringify({ detail: { code: "node_type_not_deletable", message: "no" } }));
+        return;
+      }
+      // Issue #1352's split on the write path: the sidecar answered, it just
+      // would not take this API's internal token.
+      if (url.pathname === "/delete/node" && body?.node_id === "tokenless") {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ detail: "invalid internal token" }));
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(`${JSON.stringify({ status: "healthy", deleted: 1 })}\n`);
+    });
+  });
+  await new Promise<void>((done) => sidecar.listen(0, "127.0.0.1", done));
+  const api = createProductionApiServer({
+    ...testConfig(root),
+    memoryGraph: { url: `http://127.0.0.1:${(sidecar.address() as AddressInfo).port}`, internalToken: "test" },
+  });
+  await new Promise<void>((done) => api.listen(0, "127.0.0.1", done));
+  context.after(async () => {
+    await closeApiServer(api);
+    if (sidecar.listening) await new Promise<void>((done) => sidecar.close(() => done()));
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  const origin = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
+  const headers = { ...authorization, "content-type": "application/json" };
+  const post = (body: unknown, auth: boolean) => fetch(`${origin}/api/memory/delete/node`, {
+    method: "POST",
+    headers: auth ? headers : { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+  const setting = await fetch(`${origin}/api/memory/settings`, {
+    method: "PUT", headers, body: JSON.stringify({ enabled: true }),
+  });
+  assert.equal(setting.status, 200);
+
+  assert.equal((await post({ node_id: "evidence-1", node_type: "Evidence" }, false)).status, 401);
+  for (const body of [
+    {},
+    { node_id: "", node_type: "Evidence" },
+    { node_id: 42, node_type: "Evidence" },
+    { node_id: "evidence-1", node_type: "Claim" },
+    { node_id: "evidence-1", node_type: "Evidence", session_id: "" },
+    { node_id: "evidence-1", node_type: "Evidence", session_id: 42 },
+  ]) {
+    const rejected = await post(body, true);
+    assert.equal(rejected.status, 400, JSON.stringify(body));
+    assert.match((await rejected.json() as { error: string }).error, /must be|must be a/);
+  }
+  assert.equal(calls.some((call) => call.path === "/delete/node" || call.path.startsWith("/cleanup/")), false,
+    "invalid and unauthenticated requests must not reach the sidecar");
+
+  calls.length = 0;
+  const deleted = await post({ node_id: "evidence-1", node_type: "Evidence", session_id: "session-1" }, true);
+  assert.equal(deleted.status, 200);
+  assert.deepEqual(await deleted.json(), { status: "healthy", deleted: 1 });
+  assert.deepEqual(calls, [{
+    method: "POST",
+    path: "/delete/node",
+    body: { node_id: "evidence-1", node_type: "Evidence", session_id: "session-1" },
+  }], "one targeted delete, no bulk cleanup");
+  assert.equal(calls.some((call) => call.path.startsWith("/cleanup/")), false);
+
+  const missing = await post({ node_id: "missing", node_type: "Evidence" }, true);
+  assert.equal(missing.status, 404);
+  assert.deepEqual(await missing.json(), { code: "node_not_found", error: "Memory node not found" });
+  const refused = await post({ node_id: "refused", node_type: "Evidence" }, true);
+  assert.equal(refused.status, 400);
+  assert.equal((await refused.json() as { code?: string }).code, "node_type_not_deletable");
+
+  // A refused token is not an unreachable service: the write still fails (502,
+  // nothing deleted) but the code and message say which of the two it is.
+  const tokenless = await post({ node_id: "tokenless", node_type: "Evidence" }, true);
+  assert.equal(tokenless.status, 502);
+  assert.deepEqual(await tokenless.json(), {
+    code: "memory_graph_unauthorized",
+    error: "memory graph rejected the internal token",
+  });
+
+  await new Promise<void>((done) => sidecar.close(() => done()));
+  const unreachable = await post({ node_id: "evidence-1", node_type: "Evidence" }, true);
+  assert.equal(unreachable.status, 502);
+  assert.deepEqual(await unreachable.json(), {
+    code: "memory_graph_unreachable",
+    error: "memory graph unreachable",
+  });
+});
+
+test("a memory sidecar that answers health but refuses authenticated queries reports unauthorized, not healthy", { id: "memory-graph-auth-rejection" }, async (context) => {
+  // Issue #1352. The sidecar's `/health` does not need the internal token, so
+  // a token mismatch leaves it saying healthy while every `/query/*` answers
+  // 401. The status the settings page reads must say unauthorized, and the
+  // citation read must carry a reason that is not a transport failure.
+  const tempRoot = resolve(process.cwd(), ".tmp", `memory-auth-${randomUUID()}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const calls: Array<{ authorization: string | undefined; path: string }> = [];
+  const sidecar = createHttpServer((request, response) => {
+    const path = (request.url ?? "/").split("?")[0] ?? "/";
+    calls.push({ authorization: request.headers.authorization, path });
+    response.writeHead(path === "/health" ? 200 : 401, { "content-type": "application/json" });
+    response.end(path === "/health"
+      ? JSON.stringify({ status: "healthy", backend: "local" })
+      : JSON.stringify({ detail: "invalid internal token" }));
+  });
+  let sidecarClosed = false;
+  await new Promise<void>((done) => sidecar.listen(0, "127.0.0.1", done));
+  context.after(() => new Promise<void>((done) => {
+    if (sidecarClosed) { done(); return; }
+    sidecar.close(() => done());
+  }));
+  const api = createProductionApiServer({
+    ...testConfig(tempRoot),
+    memoryGraph: { url: `http://127.0.0.1:${(sidecar.address() as AddressInfo).port}`, internalToken: "wrong-internal-token" },
+  });
+  await new Promise<void>((done) => api.listen(0, "127.0.0.1", done));
+  context.after(() => closeApiServer(api));
+  const origin = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
+  const headers = { ...authorization, "content-type": "application/json" };
+  const enabled = await fetch(`${origin}/api/memory/settings`, {
+    method: "PUT", headers, body: JSON.stringify({ enabled: true }),
+  });
+  assert.equal(enabled.status, 200);
+
+  const health = await jsonRequest<{ memoryGraph: string }>(`${origin}/api/health`, { headers: authorization });
+  assert.equal(health.body.memoryGraph, "unauthorized");
+
+  const read = async () => jsonRequest<Record<string, unknown>>(`${origin}/api/memory/query/by-node-type`, {
+    method: "POST", headers, body: JSON.stringify({ node_types: ["Evidence"] }),
+  });
+  const refused = await read();
+  assert.equal(refused.response.status, 200);
+  assert.equal(refused.body.reason, "memory_graph_unauthorized");
+  assert.deepEqual(refused.body.hits, []);
+  // The status probe and the card read both used the configured token. The
+  // probe is the O(1) ping, never a graph query: a by-node-type probe would
+  // depend on graph size and the query work budget. (The settings write above
+  // also probes, hence the lower bound rather than a count.)
+  const probes = calls.filter((call) => call.path === "/internal/ping");
+  assert.ok(probes.length >= 2);
+  assert.ok(probes.every((call) => call.authorization === "Bearer wrong-internal-token"));
+  assert.equal(calls.filter((call) => call.path === "/query/by-node-type").length, 1,
+    "health must not probe with a graph query");
+
+  // A service that is not there is still a different reading.
+  sidecarClosed = true;
+  await new Promise<void>((done) => sidecar.close(() => done()));
+  const offline = await read();
+  assert.equal(offline.body.reason, "memory_graph_unreachable");
+});
+
 test("WPC-005 a reachable sidecar whose graph is down returns 502, not 404", async (context) => {
   // The sidecar is reachable (HTTP 200) but its Neo4j is unreachable, so it
   // answers { content_hash: null, reason: "memory_graph_unreachable" }. The API
@@ -9647,6 +10883,50 @@ test("WPC-005 a reachable sidecar whose graph is down returns 502, not 404", asy
   assert.match((await response.json() as { error?: string }).error ?? "", /memory graph unreachable/);
 });
 
+test("WPC-006 a sidecar that rejects the credential returns 502, not 404", async (context) => {
+  // The WebPage lookup now distinguishes a rejected internal token from an
+  // absent node. The content endpoint must keep that distinction: a 401 is a
+  // reason the graph could not answer, so it is a 502, never the 404 the UI
+  // reads as "this page is gone".
+  const tempRoot = resolve(process.cwd(), ".tmp", `wpc-unauthorized-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const sidecar = createHttpServer((request, response) => {
+    const url = new URL(request.url ?? "/", "http://sidecar.test");
+    if (url.pathname === "/health") {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(`${JSON.stringify({ status: "healthy", backend: "local" })}\n`);
+      return;
+    }
+    // Any authenticated read, including the content-hash lookup, is refused.
+    response.writeHead(401, { "content-type": "application/json" });
+    response.end(`${JSON.stringify({ detail: "invalid internal token" })}\n`);
+  });
+  await new Promise<void>((resolveListen) => sidecar.listen(0, "127.0.0.1", resolveListen));
+  context.after(() => new Promise<void>((resolveClose) => sidecar.close(() => resolveClose())));
+  const sidecarUrl = `http://127.0.0.1:${(sidecar.address() as AddressInfo).port}`;
+
+  const api = createProductionApiServer({ ...testConfig(tempRoot), memoryGraph: { url: sidecarUrl, internalToken: "wrong-token" } });
+  await new Promise<void>((resolveListen) => api.listen(0, "127.0.0.1", resolveListen));
+  context.after(() => new Promise<void>((resolveClose) => { api.close(() => resolveClose()); api.closeAllConnections(); }));
+  const origin = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
+  const project = await jsonRequest<{ project: { id: string }; firstSession: { id: string } }>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "WebPage content rejected" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const sessionId = project.body.firstSession.id;
+  await fetch(`${origin}/api/memory/settings`, {
+    body: JSON.stringify({ enabled: true }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "PUT",
+  });
+
+  const response = await fetch(`${origin}/api/sessions/${sessionId}/web-pages/wp-anything/content`, { headers: authorization });
+  assert.equal(response.status, 502);
+  assert.match((await response.json() as { error?: string }).error ?? "", /rejected the internal token/);
+});
+
 test("deep checkpoint forwards selected MCP readiness without duplicating main notices", async (context) => {
   const tempRoot = resolve(process.cwd(), ".tmp", `reviewer-mcp-${Date.now()}-${process.pid}`);
   await mkdir(tempRoot, {recursive: true});
@@ -9664,6 +10944,11 @@ test("deep checkpoint forwards selected MCP readiness without duplicating main n
       }}]} as unknown as McpInvokeResponse;
   }};
   const {origin} = await startTestApi(context, tempRoot, transport);
+  // Only pubmed's manifest maps to the fixture's "biomed" server; arxiv's
+  // manifest rides a different mcpServerId that this transport never serves,
+  // so waiting for both would never return (same trap the first version of
+  // this helper fell into server-side).
+  await awaitBootTestBoot(origin, { connectors: ["pubmed"] });
   const model = await createTestModel(origin);
   const project = await jsonRequest<CreateProjectResponse>(`${origin}/api/projects`, {headers: authorization, method: "POST", body: JSON.stringify({name: "Review MCP"})});
   const session = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {headers: authorization, method: "POST",

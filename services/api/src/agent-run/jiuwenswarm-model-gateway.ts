@@ -21,6 +21,8 @@ import { recordInvalidArguments } from "./model-argument-diagnostics.js";
 import {
   ModelRequestError,
   EmptyModelTurnError,
+  EmptyTurnRecoveryExhaustedError,
+  EmptyTurnReplay,
   classifyModelWireError,
   isEmptyTerminalTurn,
   modelEndpointIdentity,
@@ -60,6 +62,16 @@ export interface ModelGateway {
   lastTurn(): { text: string; toolCalls: number; truncated: boolean; recoveryAttempts?: number } | undefined;
   /** The last task turn whose tool calls were withheld because their arguments could not be used. */
   lastFailure(): { requestId: string; tools: string[]; recoveryAttempts?: number } | undefined;
+  /**
+   * The classification of the last task request whose model stream failed, with
+   * the request id that failed. JiuwenSwarm replaces the exception it caught with
+   * a fixed string, so this is the only evidence left of what actually broke: the
+   * run's end can name the class instead of reporting an unattributed failure.
+   *
+   * Counts and classifications only — never prompts, answers, headers or
+   * credentials — so it is safe to surface in the run's terminal error.
+   */
+  lastStreamFailure(): { requestId: string; classification: ModelWireErrorClass; httpStatus?: number } | undefined;
   /** Payload-free metadata for active requests; never includes prompts or arguments. */
   diagnostics(): Array<{ id: string; purpose: "task" | "auxiliary"; phase: string; elapsedMs: number;
     upstreamChunks: number; downstreamChunks: number; upstreamIdleMs: number; downstreamIdleMs: number }>;
@@ -134,32 +146,6 @@ class GatewayRejection extends Error {
 const UNSUPPORTED_IMAGE_INPUT = "unsupported_image_input";
 
 type ModelStreamRetryCallbacks = NonNullable<Parameters<Streamer>[6]>;
-
-/**
- * A provider can finish a turn after streaming hidden reasoning and nothing
- * else. The model client detects that shape and the gateway replays the same
- * request a small, fixed number of times before giving up. The retry commits
- * no text or tool call (the detection requires both to be absent), so replaying
- * cannot duplicate work; it only gives a transient provider hiccup another
- * chance instead of discarding the whole agent turn.
- */
-const MAX_EMPTY_TURN_RETRIES = 2;
-const EMPTY_TURN_CLASSES: ReadonlySet<ModelWireErrorClass> = new Set(["reasoning_only", "empty_completion"]);
-
-/**
- * The bounded retries above were exhausted. It is still an empty terminal turn
- * for diagnostics (so its wire classification is unchanged), but its message
- * tells the user what happened and what to do instead of exposing only the
- * generic `semantic-error` catch-all.
- */
-class EmptyTurnRecoveryExhaustedError extends EmptyModelTurnError {
-  constructor(error: EmptyModelTurnError, retries: number) {
-    super(error.diagnostics);
-    const attempted = retries === 0 ? "" : ` after ${retries} ${retries === 1 ? "retry" : "retries"}`;
-    this.message = `The model returned no answer for this step${attempted} (empty terminal turn: no text and no tool call). Please retry the run; if it keeps happening, switch models or reduce the context size. ${error.message}`;
-    this.cause = error;
-  }
-}
 
 /** What identifies an assistant turn: the tool calls it made, or else its text. */
 const turnKey = (message: Record<string, unknown>) => {
@@ -311,11 +297,15 @@ export async function startModelGateway(
   streamer: Streamer = streamModelTurn,
   observer?: ModelCallObserver,
   lifecycle?: ModelGatewayLifecycle,
+  /** The token for the next upstream request. Read per request so a run
+   *  follows a credential rotated while it is running. */
+  resolveToken?: () => string | undefined,
 ): Promise<ModelGateway> {
   const token = randomUUID();
   const produced = new Map<string, Record<string, unknown>>();
   let last: ReturnType<ModelGateway["lastTurn"]>;
   let lastFailure: ReturnType<ModelGateway["lastFailure"]>;
+  let lastStreamFailure: ReturnType<ModelGateway["lastStreamFailure"]>;
   const active = new Map<string, () => ReturnType<ModelGateway["diagnostics"]>[number]>();
   const remember = (turn: ModelTurn, body: ChatRequest) => {
     produced.set(turnKey(turn.assistantMessage), turn.assistantMessage);
@@ -387,7 +377,15 @@ export async function startModelGateway(
         : endpoint.thinkingMode === undefined || endpoint.thinkingMode === "auto"
           ? (typeof body.reasoning_split === "boolean" ? (body.reasoning_split ? "enabled" : "disabled") : undefined)
           : undefined;
-      requestEndpoint = { ...endpoint, ...(thinkingMode ? { thinkingMode } : {}) };
+      // The access token can be rotated while the run is still going: read the
+      // current one for every request instead of reusing the endpoint's
+      // snapshot. A missing value keeps that snapshot (a local model has none).
+      const currentToken = resolveToken?.();
+      requestEndpoint = {
+        ...endpoint,
+        ...(currentToken ? { apiToken: currentToken } : {}),
+        ...(thinkingMode ? { thinkingMode } : {}),
+      };
       translated = toModelRequest(body, restore);
     } catch (error) {
       fail(400, error instanceof Error ? error.message : "Invalid gateway request",
@@ -412,7 +410,7 @@ export async function startModelGateway(
     // something to show. A tool-only call reaches its record first, which is how #1133 lost 54 of
     // 303 ids. Housekeeping is not recorded, so it gets no identity.
     const call: ModelCallIdentity | undefined = auxiliary ? undefined : { responseId: randomUUID() };
-    if (!auxiliary) lastFailure = undefined;
+    if (!auxiliary) { lastFailure = undefined; lastStreamFailure = undefined; }
     // One line per model request into the API log (and so the real-E2E
     // stack.log evidence). It is counts, timings and classifications only:
     // never prompts, answers, tool arguments, headers or credentials.
@@ -534,33 +532,30 @@ export async function startModelGateway(
       if (observed) await observe("completion", () => observed.completed(turn, history, call));
     };
     const streamTurn = async (
-      makeCallbacks: (attempt: number) => ModelStreamRetryCallbacks,
+      callbacks: ModelStreamRetryCallbacks,
       state: { text: boolean },
     ): Promise<ModelTurn> => {
-      let emptyTurnRetries = 0;
+      // The bounded replay of an empty terminal turn is shared with the native
+      // model client; the gateway only adds its own request log and its own
+      // separate budget for interrupted streams below.
+      const replay = new EmptyTurnReplay(controller.signal, {
+        enabled: !auxiliary,
+        onRetry: ({ attempt, maxRetries, classification, delayMs }) => {
+          streamRetryErrors.push(classification);
+          console.warn(`[model-gateway] retrying an empty terminal model turn request=${id} classification=${classification} attempt=${attempt}/${maxRetries} delayMs=${delayMs}`);
+        },
+      });
       for (let attempt = 0; ; attempt += 1) {
         try {
-          return await streamer(requestEndpoint, systemPrompt, history, tools, requestPolicy, controller.signal, makeCallbacks(attempt));
+          return await streamer(requestEndpoint, systemPrompt, history, tools, requestPolicy, controller.signal, replay.callbacksFor(attempt, callbacks));
         } catch (error) {
-          const classification = classifyModelWireError(error);
           // A model stream can fail after sending hidden reasoning or partial
           // tool arguments. Tool calls are withheld until the stream reaches a
           // completion boundary below, so a turn with no visible text has not
           // committed a tool yet and can be replayed safely. Never replay a
           // turn that exposed text, and never retry auxiliary housekeeping.
-          const emptyTerminal = EMPTY_TURN_CLASSES.has(classification) && !auxiliary && !state.text;
-          if (emptyTerminal && emptyTurnRetries < MAX_EMPTY_TURN_RETRIES) {
-            emptyTurnRetries += 1;
-            streamRetryErrors.push(classification);
-            const delayMs = 250 * 2 ** (emptyTurnRetries - 1);
-            console.warn(`[model-gateway] retrying an empty terminal model turn request=${id} classification=${classification} attempt=${emptyTurnRetries}/${MAX_EMPTY_TURN_RETRIES} delayMs=${delayMs}`);
-            await new Promise<void>((resolve, reject) => {
-              const timer = setTimeout(resolve, delayMs);
-              controller.signal.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); }, { once: true });
-            });
-            continue;
-          }
-          if (emptyTerminal) throw new EmptyTurnRecoveryExhaustedError(error as EmptyModelTurnError, emptyTurnRetries);
+          if (await replay.replay(error)) continue;
+          const classification = classifyModelWireError(error);
           if (attempt >= MAX_STREAM_RETRIES || auxiliary || !["network", "timeout"].includes(classification) || state.text) throw error;
           streamRetryErrors.push(classification);
           const delayMs = 250 * 2 ** attempt;
@@ -602,10 +597,10 @@ export async function startModelGateway(
         await prepare();
         controller.signal.throwIfAborted();
         const visible = { text: false };
-        const turn = await streamTurn((attempt) => ({
+        const turn = await streamTurn({
           onProgress: () => { upstream(); trace("receive"); },
           onTextDelta: (delta) => { if (delta.length > 0) visible.text = true; writeDelta({ content: delta }); },
-          onThinkingDelta: (delta) => { if (attempt === 0) writeDelta({ reasoning_content: delta }); },
+          onThinkingDelta: (delta) => writeDelta({ reasoning_content: delta }),
           onToolCallDelta: (delta) => {
             // Keep tool arguments behind the finish boundary: even valid JSON
             // can be semantically incomplete when the response hits its cap.
@@ -620,7 +615,7 @@ export async function startModelGateway(
           // the run, so the transport classifies its one record accordingly.
           rejectEmptyTerminalTurn: !auxiliary,
           onWireDiagnostics: logWire,
-        }), visible);
+        }, visible);
         controller.signal.throwIfAborted();
         await recordInvalidArguments(turn, id);
         const invalid = invalidCalls(turn);
@@ -644,14 +639,14 @@ export async function startModelGateway(
       await prepare();
       controller.signal.throwIfAborted();
       const visible = { text: false };
-      const turn = await streamTurn(() => ({
+      const turn = await streamTurn({
         onProgress: upstream,
         onTextDelta: (delta) => { if (delta.length > 0) visible.text = true; progress(); },
         onThinkingDelta: progress,
         onToolCallDelta: () => { progress(); },
         rejectEmptyTerminalTurn: !auxiliary,
         onWireDiagnostics: logWire,
-      }), visible);
+      }, visible);
       controller.signal.throwIfAborted();
       await recordInvalidArguments(turn, id);
       const invalid = invalidCalls(turn);
@@ -678,7 +673,17 @@ export async function startModelGateway(
       // classification stays whatever the original diagnostics recorded.
       const failure = error instanceof EmptyModelTurnError && !(error instanceof EmptyTurnRecoveryExhaustedError)
         ? new EmptyTurnRecoveryExhaustedError(error, 0) : error;
-      reportWire(classifyModelWireError(failure));
+      const classification = classifyModelWireError(failure);
+      reportWire(classification);
+      // Keep the class for the run's end: JiuwenSwarm replaces this exception with
+      // a fixed string, so without this the terminal error would carry no evidence
+      // of what failed. Task requests only — a housekeeping failure is not the
+      // reason this run stopped. A classified HTTP status travels with the class so
+      // the reader can tell a rejected credential from an unavailable provider.
+      if (!auxiliary) {
+        lastStreamFailure = { requestId: id, classification,
+          ...(failure instanceof ModelRequestError ? { httpStatus: failure.statusCode } : {}) };
+      }
       trace(controller.signal.aborted ? "cancelled" : "error", true);
       const status = failure instanceof ModelRequestError && failure.statusCode >= 400 && failure.statusCode < 600 ? failure.statusCode : 502;
       const original = failure instanceof Error ? failure.message : String(failure);
@@ -703,6 +708,7 @@ export async function startModelGateway(
     restore,
     lastTurn: () => last,
     lastFailure: () => lastFailure,
+    lastStreamFailure: () => lastStreamFailure,
     diagnostics: () => [...active.values()].map(snapshot => snapshot()),
     close: () => new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }),
   };

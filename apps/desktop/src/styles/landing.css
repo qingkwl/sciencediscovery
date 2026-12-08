@@ -184,7 +184,7 @@
   height: 36px;
   padding: 0 18px;
   border: 1px solid #ececec;
-  border-radius: 999px;
+  border-radius: 12px;
   background: #fff;
   color: #333;
   font-size: 15px;
@@ -380,7 +380,7 @@
   margin: -3px -7px;
   padding: 3px 7px;
   border: 0;
-  border-radius: var(--radius-xs);
+  border-radius: 12px;
   background: transparent;
   color: inherit;
   cursor: pointer;

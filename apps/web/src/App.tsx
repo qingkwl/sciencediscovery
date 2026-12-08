@@ -116,6 +116,7 @@ import type {
 } from "@sciencediscovery/schema";
 import type { ModelCatalogDetails } from "@sciencediscovery/schema";
 import { constrainCatalogThinking, setModelCatalogSnapshot, effectiveRunnerIds } from "@sciencediscovery/schema";
+import { specialistCapabilityAccess } from "@sciencediscovery/schema";
 import { DEFAULT_MODEL_API_VARIANT, MODEL_API_VARIANTS } from "@sciencediscovery/schema";
 import {
   classifyScientificArtifact,
@@ -201,6 +202,7 @@ import {
 import { globalSettingsDraft, ScopedSettingsEditor } from "./ScopedSettingsEditor.js";
 import { PluginWebHost } from "./plugins/host.js";
 import { ResearchPackageDialogs, type ResearchPackageDialogTarget } from "./research-package/ResearchPackageActions.js";
+import { ResearchSnapshotComposer } from "./research-package/ResearchSnapshotComposer.js";
 import { ResearchPackageExportMonitor } from "./research-package/ResearchPackageExportTasks.js";
 import type { PluginComposition } from "./api/plugins.js";
 import { duplicateModelProfileId } from "./modelLabels.js";
@@ -248,7 +250,7 @@ import {
   type WorkspaceFileTreeEntry,
 } from "./artifactTree.js";
 import { createWebSettingsDraft, WebSettingsEditor, webSettingsRequest, type WebSettingsDraft } from "./WebSettingsEditor.js";
-import { ProxyPolicySelect, ProxySettingsEditor, type ProxyFormDraft } from "./ProxySettingsEditor.js";
+import { ProxyPolicySelect, ProxySettingsEditor, type ProxyFormDraft, type ProxySectionState } from "./ProxySettingsEditor.js";
 import { McpServerSettings } from "./McpServerSettings.js";
 import { ProviderModelSettings, type ProviderModelSettingsHandle } from "./ProviderModelSettings.js";
 
@@ -1368,6 +1370,12 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
   const [mcpProxyPoliciesEdit, setMcpProxyPoliciesEdit] = useState<McpProxyPolicies>();
   const [proxyFormEdit, setProxyFormEdit] = useState<ProxyFormDraft>();
   const [proxyEditorRevision, setProxyEditorRevision] = useState(0);
+  // The editor's disclosure sections ("Advanced: saved proxies", "Module proxy
+  // policies") are owned here so they survive the editor remount that closes
+  // its local form state after a save: `proxyEditorRevision` is bumped by both
+  // clearSystemSettingsDrafts() and saveProxyDraft(), and an uncontrolled
+  // `<details>` would come back collapsed, hiding the entry just saved.
+  const [proxySectionState, setProxySectionState] = useState<ProxySectionState>({ advanced: false, modules: false });
   // Model/provider policies that pointed at a proxy entry staged for deletion
   // (already reset to inherit in the models/providers state). Kept as the
   // pre-rewrite snapshot so saveProxyDraft can drive the server-side
@@ -5144,6 +5152,11 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
     );
   }
 
+  // The composer reports the sources the next run will use, so it needs the
+  // bound Specialist's access mode, not only its connector list: `specific`
+  // replaces the Session's selection instead of extending it.
+  const boundSpecialist = session ? specialists.find((item) => item.id === session.specialistId) : undefined;
+
   return (
     <ErrorDiagnosticClient.Provider value={client}><RuntimeConfigClient.Provider value={client}><ResearchContinuationContext.Provider value={continuationTasks}><PluginWebHost client={client} projectId={activeProjectId} sessionId={activeSessionId}>
     <div className="app-shell">
@@ -5704,14 +5717,7 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
                   <ComposerCommandChips commands={selectedComposerCommands} onRemove={removeComposerCommand} />
                   <ComposerReferenceChips references={composerReferences} onRemove={removeComposerReference} />
                   {pendingAnnotations.length ? <div className="annotation-chips">{pendingAnnotations.map((annotation) => <button key={annotation.id} onClick={() => setPendingAnnotations((current) => current.filter((item) => item.id !== annotation.id))} title={t("app.removeAnnotation", { name: annotation.artifactLogicalName, note: annotation.note })} type="button"><TargetIcon size={12} /> {annotation.artifactLogicalName}: {annotation.note} <CloseIcon size={12} /></button>)}</div> : null}
-                  {sessionEvidenceLocked ? <div className="research-snapshot-composer" aria-label={t("researchPackage.snapshotAria")}>
-                    <strong>{t("researchPackage.snapshotReadonly")}</strong>
-                    <ContinueResearchButton client={client} disabled={!session.researchSnapshot?.continuationAvailable || session.researchSnapshot.state !== "ready"} key={session.id} onCreated={openResearchContinuation} sessionId={session.id} />
-                    <p>{session.researchSnapshot?.state === "failed" ? t("researchPackage.snapshotFailed") : session.researchSnapshot?.state === "importing" ? t("researchPackage.snapshotImporting") : t("researchPackage.snapshotReady")}</p>
-                    {(session.researchSnapshot?.sessionIds.length ?? 0) > 1 ? <p>{t("researchPackage.snapshotRelated", { count: session.researchSnapshot?.sessionIds.length ?? 0 })}</p> : null}
-                    {session.researchSnapshot?.historyLimited ? <p>{t("researchPackage.snapshotHistoryLimited")}</p> : null}
-                    {session.researchSnapshot?.state === "ready" && !session.researchSnapshot.continuationAvailable ? <p>{t("researchPackage.snapshotNoContinuation")}</p> : null}
-                  </div> : <textarea ref={composerTextarea} disabled={sessionReadOnly} value={message} onChange={(event) => {
+                  {sessionEvidenceLocked ? <ResearchSnapshotComposer client={client} onCreated={openResearchContinuation} sessionId={session.id} snapshot={session.researchSnapshot} /> : <textarea ref={composerTextarea} disabled={sessionReadOnly} value={message} onChange={(event) => {
                     const value = event.target.value;
                     setMessage(value);
                     if (!value.startsWith("/evolve-design")) {
@@ -5759,7 +5765,8 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
                         disabled={isRunning || sessionReadOnly}
                         enabledIds={session.enabledConnectorIds}
                         onToggle={toggleConnector}
-                        specialistIds={specialists.find(item => item.id === session.specialistId)?.connectorIds ?? []}
+                        specialistAccess={specialistCapabilityAccess(boundSpecialist)}
+                        specialistIds={boundSpecialist?.connectorIds ?? []}
                         sourceStatuses={mcpReadiness.sourceStatuses}
                         onOpen={mcpReadiness.check}
                         onReload={mcpReadiness.reload}
@@ -6227,6 +6234,7 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
                     }
                   }}
                   onDraftStateChange={setProviderDraftDirty}
+                  onEditDefaultModel={() => selectSystemSettingsGroup("global")}
                   onError={reportSystemSettingsError}
                   onModelsChange={(items) => { setModels(items); void refreshModelState().catch(reportSystemSettingsError); }}
                   onNotice={(message, detail) => pushToast("success", message, detail)}
@@ -6245,6 +6253,8 @@ export function App({ initialToken }: { initialToken?: string } = {}) {
                 proxySettings
                   ? <ProxySettingsEditor
                       key={proxyEditorRevision}
+                      sectionState={proxySectionState}
+                      onSectionStateChange={setProxySectionState}
                       formDraft={proxyFormEdit}
                       onFormDraftChange={setProxyFormEdit}
                       mcpPolicies={mcpProxyPoliciesEdit ?? mcpProxyPolicies}

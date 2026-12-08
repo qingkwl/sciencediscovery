@@ -55,7 +55,7 @@ import { DatasetStagingError, casHash, needsData, stageDataset, type DatasetSour
 import type { RunTokenRegistry } from "./llm-proxy.js";
 import { isolationIssues } from "./preflight.js";
 import { probeEvolveSandbox, toSidecarCapability, type EvolveSandboxCapability } from "./sandbox.js";
-import { EvolveSidecarError, type EvolveSidecarClient } from "./sidecar.js";
+import { EvolveSidecarError, type EvolveSidecarClient, type EvolveStopReason } from "./sidecar.js";
 import type { EvolutionStore } from "./store.js";
 
 export type EvolveRunSubscriber = (record: EvolveEventRecord) => void;
@@ -509,6 +509,21 @@ export class EvolveOrchestrator {
     let adopted = 0;
     for (const run of runs) {
       if (!isEvolveRunActive(run.status)) continue;
+      // The record is not the work. The sidecar runs in its own process and
+      // outlives this one, so the search it is still executing has to be told
+      // to stop: settling the record alone left it spending (#1616), and the
+      // retry that followed started a second search beside it. A sidecar that
+      // does not know the run answers `false`, which is why this is safe to
+      // send for every orphan.
+      const stopped = await this.sidecar.stop(run.id, {
+        cause: "disconnect",
+        reason: "the control plane restarted; this search was stopped",
+      });
+      // `stop` also answers false for a refused or unreachable stop, and the
+      // record below is settled either way: "the search is over" is the honest
+      // thing to show a reader, but an unconfirmed stop is what a later double
+      // spend would be built on, so it has to be visible in the log.
+      if (!stopped) apiLog.warn("evolve_stop_not_accepted", { phase: "adopt", runId: run.id });
       // What is actually recoverable, per algorithm. PUCT refuses a resume
       // outright — its tree would have to be rebuilt from the event log first,
       // and without that a new node reuses an index the graph already spent.
@@ -604,6 +619,18 @@ export class EvolveOrchestrator {
       }
       const isolation = isolationIssues(run.goal, await this.sandboxCapability());
       if (isolation.length) return { refusedBecause: isolation[0]!.message };
+      // The run this retry replaces may still be executing over there — a run
+      // adopted at boot is failed in the store while the sidecar keeps going —
+      // so it is stopped first, or the session ends up with two searches.
+      const stopped = await this.sidecar.stop(run.id, {
+        cause: "disconnect",
+        reason: "a retry replaced this search",
+      });
+      // The replacement starts regardless — refusing the retry would leave the
+      // user with a failed card and no way forward — so an unconfirmed stop is
+      // reported instead of swallowed: it is the case where two searches may
+      // be running for one session.
+      if (!stopped) apiLog.warn("evolve_stop_not_accepted", { phase: "retry", runId: run.id });
       return {
         run: await this.start({
           goal: run.goal,
@@ -617,15 +644,21 @@ export class EvolveOrchestrator {
     }
   }
 
-  /** Ask the sidecar to stop; the terminal event still comes over the stream. */
-  async stop(runId: string): Promise<boolean> {
+  /** Ask the sidecar to stop; the terminal event still comes over the stream.
+   *
+   *  `why` defaults to a user stop, which is what every caller that is a person
+   *  (or the agent acting for one) means. The budget gates pass their own cause
+   *  and the sentence they already record: the sidecar needs both, because a
+   *  token budget that ran out is allowed one bounded held-out evaluation of the
+   *  candidate it already paid for, and a user stop is not. */
+  async stop(runId: string, why: EvolveStopReason = { cause: "user" }): Promise<boolean> {
     const entry = this.inFlight.get(runId);
     if (!entry) return false;
     if (entry.stopping) return true;
     entry.stopping = true;
     // Stop paid model work immediately, including calls waiting for headers.
     this.runTokens?.revoke(runId);
-    const stopped = await this.sidecar.stop(runId);
+    const stopped = await this.sidecar.stop(runId, why);
     if (!stopped) {
       // The sidecar does not know this search (it may have just finished, or
       // the process restarted). Abort the stream so the run cannot hang.
@@ -789,18 +822,28 @@ export class EvolveOrchestrator {
     const seconds = run.goal.budget.maxSeconds;
     if (!Number.isFinite(seconds) || seconds <= 0) return;
     entry.wallClockTimer = setTimeout(() => {
-      void this.tripBudget(run.id, `wall-clock budget reached (${seconds}s)`);
+      // `wall_clock`, not `budget`: a hard wall-clock ceiling exists to bound wall
+      // time, so the sidecar must abort promptly instead of spending more of it on
+      // a held-out finalization. Only a token/cost budget that ran out may
+      // finalize; conflating the two is what the cause channel is for.
+      void this.tripBudget(run.id, `wall-clock budget reached (${seconds}s)`, "wall_clock");
     }, seconds * 1000);
   }
 
   /** Ask the search to wind down and remember why, so the terminal status can
-   *  say "budget" rather than "stopped". */
-  private async tripBudget(runId: string, gate: string): Promise<void> {
+   *  say "budget" rather than "stopped".
+   *
+   *  `cause` is sent with the stop request because the sidecar branches on it: a
+   *  token or cost budget that ran out may still run one bounded held-out
+   *  evaluation, a wall-clock limit may not. */
+  private async tripBudget(
+    runId: string, gate: string, cause: EvolveStopReason["cause"] = "budget",
+  ): Promise<void> {
     const entry = this.inFlight.get(runId);
     if (!entry || entry.budgetGate) return;
     entry.budgetGate = gate;
-    apiLog.info("evolve_budget_exhausted", { gate, runId });
-    await this.stop(runId);
+    apiLog.info("evolve_budget_exhausted", { cause, gate, runId });
+    await this.stop(runId, { cause, reason: gate });
   }
 
   /** Check the spend gates after a cost event. */
@@ -841,6 +884,14 @@ export class EvolveOrchestrator {
       case "search_finished": {
         const entry = this.inFlight.get(runId);
         const gate = entry?.budgetGate;
+        // The run record has always counted expansions dispatched, and the
+        // sidecar now names that same population explicitly as `attempts`.
+        // Prefer it at the terminal event: a resumed or replayed stream can
+        // have started past some `expanded` records, and a stored run must not
+        // keep a count that depends on where this process began folding.
+        if (typeof event.attempts === "number") {
+          await this.store.patchRun(runId, { candidates: event.attempts });
+        }
         const reported = event.status === "running" || event.status === "pending" ? "failed" : event.status;
         // A budget-tripped run reaches the sidecar as an ordinary stop; the
         // control plane is the only side that knows why it was asked to stop.
@@ -873,6 +924,15 @@ export class EvolveOrchestrator {
     await this.store.finishRun(runId, status, failure);
     if (status === "succeeded" && bestNodeIndex !== undefined) {
       await this.publishWinner(runId, bestNodeIndex);
+    } else {
+      // A finished search that publishes nothing is ordinary for a budget stop
+      // or a search that named no result node. Name the reason here so a missing
+      // artifact is not later diagnosed from a bare, silent predicate timeout.
+      apiLog.info("evolve_publish_skipped", {
+        bestNodeIndex: bestNodeIndex ?? null,
+        reason: status === "succeeded" ? "no_result_node" : status,
+        runId,
+      });
     }
   }
 
@@ -887,7 +947,10 @@ export class EvolveOrchestrator {
     if (!this.options.publishResult) return;
     try {
       const run = await this.store.readRun(runId);
-      if (!run) return;
+      if (!run) {
+        apiLog.info("evolve_publish_skipped", { bestNodeIndex, reason: "run_read_miss", runId });
+        return;
+      }
       const records = await this.store.readEvents(runId);
       // The winning node's own source. `seeded` carries one too, and node 0
       // winning means nothing beat the seed — there is no result to save.
@@ -897,7 +960,18 @@ export class EvolveOrchestrator {
         if (candidate.type !== "expanded" || candidate.nodeIndex !== bestNodeIndex) continue;
         winnerCodeHash = candidate.codeHash;
       }
-      if (!winnerCodeHash) return;
+      if (!winnerCodeHash) {
+        // Node 0 winning is the seed winning: no candidate improved on it, so
+        // there is no result to save and publishing the seed as its own
+        // improvement would be a lie. A non-zero winner without its `expanded`
+        // record is a different, real miss.
+        apiLog.info("evolve_publish_skipped", {
+          bestNodeIndex,
+          reason: bestNodeIndex === 0 ? "seed_won" : "winner_source_missing",
+          runId,
+        });
+        return;
+      }
       await this.options.publishResult({ run, winnerCodeHash });
     } catch (error) {
       apiLog.warn("evolve_publish_result_failed", { reason: String(error), runId });

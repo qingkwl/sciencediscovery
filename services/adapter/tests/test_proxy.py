@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import secrets
 
 import httpx
 import pytest
@@ -102,6 +103,22 @@ async def test_legacy_down_is_a_502_with_a_json_body():
     assert json.loads(response.text)["error"] == "legacy_unavailable"
 
 
+async def test_a_nul_in_the_path_is_the_client_mistake_not_a_500():
+    """A `%00` cannot be an upstream URL; httpx raises `InvalidURL`, which is not
+    an `httpx.HTTPError`, so the adapter has to answer it itself."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("a malformed path must never reach the upstream")
+
+    response = await call(handler, url="/api/models/id-%00")
+
+    assert response.status_code == 400
+    body = response.json()
+    assert body["error"] == "invalid_request"
+    assert body["message"] == "Malformed request path"
+    assert len(body["requestId"]) == 32
+
+
 async def test_retries_transient_transport_errors_for_safe_reads():
     calls = 0
 
@@ -186,3 +203,36 @@ async def test_a_path_outside_api_reaches_the_legacy_server_too():
     response = await call(handler, url="/assets/app.js")
     assert seen["url"] == "http://legacy.test/assets/app.js"
     assert response.headers["content-type"] == "text/html"
+
+
+async def test_default_model_gateway_is_available_before_runs_and_after_restart(monkeypatch):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+    from sciencediscovery_adapter.llm_proxy import LlmRoute
+
+    monkeypatch.setattr("sciencediscovery_adapter.app.forget_stale_aliases", AsyncMock())
+    api_token = secrets.token_hex(16)
+    settings = replace(SETTINGS, api_token=api_token)
+    seen = []
+
+    def handler(request):
+        seen.append((str(request.url), request.headers.get("authorization")))
+        return streamed(200, b'{"choices":[]}', {"content-type": "application/json"})
+
+    for _ in range(2):
+        app = create_app(settings)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=legacy_transport(handler)) as models:
+            app.state.models = models
+            routes = app.state.agent_runner.routes
+            token = routes.add(LlmRoute(base_url="http://expired-run.test/v1", api_key=secrets.token_hex(16),
+                                       model="unrelated-model", tool_prefix="", tool_names=frozenset()))
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://adapter") as client:
+                for live in (True, False):
+                    if not live:
+                        routes.remove(token)
+                    response = await client.post(
+                        "/llm/default/v1/chat/completions", json={"messages": []},
+                        headers={"authorization": f"Bearer {routes.default_key}"},
+                    )
+                    assert response.status_code == 200
+    assert seen == [("http://legacy.test/api/internal/llm/default/v1/chat/completions", f"Bearer {api_token}")] * 4

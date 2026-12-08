@@ -15,6 +15,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 
 import { TEXT } from "../../text.js";
+import { useDialogFocusTrap } from "../use-dialog-focus-trap.js";
 import { claimsEscape } from "../dialog-escape.js";
 
 /**
@@ -40,6 +41,8 @@ interface Props {
   /** Forms with stacked choices (the specialist form) need more room than the
    *  model form's five fields. */
   wide?: boolean;
+  /** Specialist capability selection uses a right-side drawer. */
+  side?: boolean;
 }
 
 /**
@@ -51,7 +54,11 @@ interface Props {
  * key here first is what keeps only the modal from closing. Between two
  * settings modals the stack above decides which one is on top.
  */
-export function SettingsModal({ children, closeDisabled = false, hint, label, onClose, wide = false }: Props) {
+export function SettingsModal({ children, closeDisabled = false, hint, label, onClose, wide = false, side = false }: Props) {
+  const surface = useRef<HTMLDivElement>(null);
+  // The drawer is a dialog stacked on the settings panel; the shared trap keeps
+  // the keyboard here and hands it back when the drawer closes (#1745).
+  useDialogFocusTrap(surface, { active: side, selector: "button, input, select, textarea, [tabindex='0']" });
   // Re-registering on every new callback would move this dialog back on top of
   // a picker that opened after it, so the listener reads the current callback
   // through a ref and registers once.
@@ -80,7 +87,7 @@ export function SettingsModal({ children, closeDisabled = false, hint, label, on
 
   return (
     <div
-      className="modal-scrim"
+      className={`modal-scrim${side ? " specialist-drawer-scrim" : ""}`}
       onPointerDown={(event) => {
         // A nested picker draws over this scrim; closing this dialog too would
         // close both on one click.
@@ -91,9 +98,10 @@ export function SettingsModal({ children, closeDisabled = false, hint, label, on
       <div
         aria-label={label}
         aria-modal="true"
-        className={`settings-modal${wide ? " is-wide" : ""}`}
+        className={`settings-modal${wide ? " is-wide" : ""}${side ? " specialist-drawer" : ""}`}
         onPointerDown={(event) => event.stopPropagation()}
         role="dialog"
+        ref={surface}
       >
         <div className="settings-modal-head">
           <div className="settings-modal-heading">

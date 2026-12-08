@@ -57,7 +57,15 @@ interface McpToolResult {
 
 MCP 只产生 Record、Citation、ArtifactCandidate、Warning 和结构化数据。Claim、EvidenceItem 和 EvidenceBrief 属于 Agent 阅读和论证阶段，不由查询 MCP 直接生成。
 
-上述接口是 Node 内部标准化结果，不是要求任意自定义服务器直接返回的协议格式。通用自定义适配器将 MCP 的 `content` 和可选 `structuredContent` 放入 `data`，返回空 `records` 和 `warnings`，并标记 `untrusted: true`；不会自动把文本或链接解释为科研证据或下载候选。
+上述接口是 Node 内部标准化结果，不是要求任意自定义服务器直接返回的协议格式。通用自定义适配器将 MCP 的 `content` 和可选 `structuredContent` 放入 `data`，并标记 `untrusted: true`。当工具的载荷包含 `structuredContent.records` 数组时，每个带有可识别字段（`doi`、`identifier`、`id`、`url`、`pmid`、`pmcid` 或 `accession`）的条目会转换为标准 `McpRecord`——标识符、标题、URL、一条合成引用，以及作为 `structuredData` 的原始条目——因此审计账本的 `resultCount` 反映提供方实际返回的数量。无法识别标识符的条目会被跳过；不带 `records` 数组的载荷仍标准化为空 `records`。适配器不会把自由文本或链接解释为科研证据或下载候选。
+
+### 3.1 失败契约
+
+失败调用始终保留 `isError: true`，不会进入成功结果标准化或缓存。内置服务器在 `structuredContent` 中返回 `ok: false`、`version: 1`、`kind`（`http` 或 `transport`）、`failureKind`、`records: []` 和 `untrusted: true`。可选事实包括 `statusCode`、仅含 origin 的 `endpoint`、`failureScope`、`retryAfterMs`、`exception`、`phase`，以及仅超时携带的 `budgetS`。调用账本提供权威的 `sourceId`、`toolId`；`attempts[].failure` 保留类型化原因，原始响应 CAS 对象保留已脱敏的内容块和结构化载荷。
+
+分类、重试等待、HTTP 归因和错误码均优先读取结构化事实。没有结构化 envelope 时，才依次回退到旧 marker 和文本分类。传输故障不会生成 HTTP `upstream`；Agent 仍能读取错误文本。
+
+内置工具保留宽松的字典 `outputSchema`，同时接受成功字典和失败 envelope。gateway 包装器在带元数据的异常路径返回 `CallToolResult`，绕过服务端仅适用于成功结果的校验；Node SDK 仍会按公布的输出 schema 校验结构化错误。测试同时验证 schema 兼容性和实际客户端调用。自定义服务器若采用更严格的 schema，须在其中包含错误形状，或不公布该 schema。
 
 ## 4. Source Manifest
 
@@ -121,7 +129,8 @@ Inspector -> 指定 Session + 显式选择单台服务器 ------------+    -> Mc
 - `stdio` 使用 `command`、`args`、可选 `cwd` 和 `env`；`http` / `sse` 使用 MCP `url`、`headers` 和认证配置。普通网页 URL 或模型 API URL 不能代替 MCP 端点。
 - 工具超时默认 60 秒，必须是 1-600 秒整数，不能关闭。当前不提供独立的初始化、工具调用和重连超时配置项。
 - 新建表单默认停用；JSON 导入接受 `mcpServers` 对象，先校验整个批次，再一次保存，导入项强制停用。导入不执行工具，也不自动授予 Agent 使用权。
-- 桌面端导入入口（2026-11-23）：点击“导入”展开“粘贴 JSON”和“上传 JSON 文件”。前者保留现有文本卡片；后者在浏览器读取不超过 1.5 MB 的 UTF-8 JSON（接受 BOM），自动填写同一卡片的全宽 JSON 编辑框并生成服务器预览，不自动写入。两种来源共用 `mcpServers` 解析和现有逐台导入流程，用户点击“开始导入”后才发送请求。每台服务器分别报告结果，某台失败不撤销其他已成功项。取消选文件不改变状态；读取失败、无效 JSON 或空配置显示错误且不发送导入请求，可更正文本或重新选择同一文件。导入中禁止重复操作和关闭卡片。
+- 桌面端添加入口（2026-11-26）：黑色“新增 MCP 服务器”菜单提供“手动填写”和“导入 JSON”。文件或粘贴的 UTF-8 JSON（接受 BOM，不超过 1.5 MB）填入同一可编辑新增表单，仅“确认添加／确认添加 N 台服务器”通过普通保存接口逐台发送请求，不再使用独立桌面导入请求或预览确认步骤。部分失败保留已成功项，重试仅处理未保存项。取消文件选择不改变状态；读取失败、无效或空 JSON 显示错误但不写入。文本输入即使解析成功也保持 JSON 编辑框光标；上传文件后可将焦点交给已填写表单。保存期间禁止重复提交和关闭。
+- 桌面自定义卡片、详情和编辑表单底部开关写入同一个 `enabled` 字段；详情中独立的“默认使用”开关写入会话默认来源。内置卡片开关只控制默认使用。批量启停仅更新筛选后可见的自定义服务，不改变默认来源或隐藏服务。卡片菜单提供试用／编辑／删除，详情保留连接测试和 OAuth 恢复；试用新建选中该来源的会话，不自动发送消息。
 - 保存配置会使旧检查结果失效，并刷新 Catalog；工具发现或输入 Schema 不兼容时，不把对应工具暴露给 Agent。测试使用独立客户端，可探测停用服务器，结束后关闭探测连接，不改变启用状态。
 - 服务端加载持久化配置后注册动态 Source ID，使 Store 能识别已有连接器选择；工具列表和检查状态由运行时发现恢复，不作为永久配置保存。
 - 删除会移除配置、注册项、检查状态、本地 OAuth 凭据及配置中的连接器引用，再刷新 Catalog；不会卸载 STDIO 程序或删除远端数据。

@@ -595,6 +595,18 @@ export function isEvolveRunActive(status: EvolveRunStatus): boolean {
   return !EVOLVE_TERMINAL_STATUSES.includes(status);
 }
 
+/**
+ * Whether this installation is running this search *now*.
+ *
+ * A run restored from a research package carries `sourceRunId`: it is a record of
+ * the snapshot, not a search started here, so it can never be the reason a Session
+ * looks busy (#1368). Display code still uses `isEvolveRunActive(status)` for the
+ * live/finished split — a snapshot row is shown, just not as this Session's work.
+ */
+export function isEvolveRunLive(run: Pick<EvolveRun, "sourceRunId" | "status">): boolean {
+  return !run.sourceRunId && isEvolveRunActive(run.status);
+}
+
 /** Why a search ended as `failed`, in a form the client can translate.
  *
  * The prose in `error` is kept for diagnostics and older clients, but a card
@@ -623,6 +635,9 @@ export interface EvolveRunFailure {
 export interface EvolveRun {
   algorithm: EvolveAlgorithm;
   bestNodeIndex?: number;
+  /** Expansions dispatched, failed and duplicate attempts included — the same
+   *  population `search_finished.attempts` names. Not archive size: the seed
+   *  is not an attempt, and a call that never returned still is. */
   candidates: number;
   costCents: number;
   createdAt: string;
@@ -637,6 +652,22 @@ export interface EvolveRun {
    * so a reconnect can replay without double-counting. */
   lastSeq: number;
   projectId?: string;
+  /**
+   * Set when this run was copied out of an imported research-package snapshot:
+   * the id of the run it was copied from. The copy is a record of what the package
+   * carried, not a search this installation ran, which is why read paths that
+   * aggregate across Sessions must skip it (#1368).
+   */
+  sourceRunId?: string;
+  /**
+   * How this run came into being. `"snapshot"` marks a run restored from a
+   * research package; absent for every run this installation created itself.
+   *
+   * `sourceRunId` already implies the snapshot case; this marker keeps the
+   * meaning explicit for readers that never look at the id, and leaves room for
+   * other origins without overloading an id field.
+   */
+  origin?: "snapshot";
   /** Set when this run continues another run's search (`--resume`). */
   resumedFromRunId?: string;
   /** Set when this run was created by retrying a failed run. */
@@ -655,6 +686,12 @@ export type EvolveRejectionCategory =
    *  because the two need opposite fixes — one is a prompt or an environment
    *  problem, the other is a search that is not finding improvements. */
   | "candidate-failed"
+  /** The search stopped before this candidate was measured: the last model
+   *  call was abandoned, or its evaluation was cut short when the run ended.
+   *  Distinct from `candidate-failed` because nothing about the program was
+   *  tested — it is a candidate nobody measured, and the fix is to give the run
+   *  more budget rather than to read the candidate's code. */
+  | "cancelled"
   | "below-threshold"
   | "constraint-violated"
   | "stale"
@@ -721,6 +758,13 @@ export type EvolveEvent =
     gateScore?: number;
     nodeIndex: number;
     reward: number;
+    /** Per-criterion raw measurements, keyed by criterion id, before
+     *  normalisation — what the evaluator actually reported. A criterion
+     *  literally named `score`, whose normalised value necessarily collides
+     *  with the aggregate's name, keeps its 0.6 here next to the normalised
+     *  0.3. Absent on events written before the field existed; those carried
+     *  raw values in `criteria`. */
+    rawCriteria?: Record<string, number>;
     rolloutScore?: number;
     type: "evaluated";
   }
@@ -745,8 +789,28 @@ export type EvolveEvent =
   | {
     bestNodeIndex: number | null;
     bestTestScore?: number;
+    /** Archive entries at the end of the run, the baseline included. This is
+     *  the count this field has always carried; consumers that subtract one
+     *  for the seed mean "generated candidates" and should prefer `generated`
+     *  below, which is correct even when an attempt failed or a model
+     *  regenerated identical code. */
     candidates: number;
-    /** What the run planned, next to the `candidates` it actually produced. */
+    /** How many expansions were attempted: every selection that spent a round
+     *  of the budget, including a model call that never returned and a
+     *  candidate whose code duplicated an earlier program. This — not archive
+     *  growth — is what `expansionsPlanned` is measured against. Absent on
+     *  events written before the field existed; readers fall back to
+     *  `candidates - 1`. */
+    attempts?: number;
+    /** Distinct new programs the attempts produced, the baseline excluded. */
+    generated?: number;
+    /** Attempts that produced a valid, scored candidate. */
+    evaluated?: number;
+    /** Every node the archive held, the baseline included. Equal to
+     *  `candidates` when a current sidecar wrote the event; named separately
+     *  so the populations cannot be confused again. */
+    archiveNodes?: number;
+    /** What the run planned, next to the `attempts` it actually made. */
     expansionsPlanned?: number;
     /** The winner against the starting program on the same held-out cases,
      *  paired and tested — so a reader can tell "improved" from "scored higher

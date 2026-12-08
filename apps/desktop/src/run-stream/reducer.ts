@@ -17,6 +17,7 @@ import { TEXT } from "../text.js";
 import {
   type AssistantResponse,
   type AssistantTurn,
+  type AutoAuthorizedNetwork,
   type RunStreamState,
   isTerminalRunStatus,
   mergeText,
@@ -100,8 +101,18 @@ export function reduceRunStream(
   switch (event.type) {
     case "run.queued":
       // The earliest place a run id is visible at all: the POST that starts
-      // the run does not return one.
-      return { ...advanced, runId: event.run.id, ...runTimes(advanced, event.run), status: event.run.status };
+      // the run does not return one. The snapshot also carries the run's own
+      // question and the message it becomes, which is what the transcript's
+      // leading user row is drawn from and later handed over by (W4).
+      return {
+        ...advanced,
+        blockedReason: undefined,
+        prompt: event.run.prompt,
+        runId: event.run.id,
+        userMessageId: event.run.userMessageId ?? advanced.userMessageId,
+        ...runTimes(advanced, event.run),
+        status: event.run.status,
+      };
 
     case "run.started":
       return { ...advanced, modelName: event.model.name, runId: event.runId, status: "running" };
@@ -207,10 +218,48 @@ export function reduceRunStream(
       // is the same request with a decision on it.
       return { ...advanced, permissions: mergePermission(advanced.permissions, event.request) };
 
+    case "permission.auto_authorized": {
+      // Full access answered this without a card. Keyed by the authorization so
+      // a redelivered event (or its replay) updates the line rather than adding
+      // a second account of the same grant.
+      const entry: AutoAuthorizedNetwork = {
+        agentId: event.agentId,
+        authorizationId: event.authorizationId,
+        executionId: event.executionId,
+        hosts: event.hosts,
+        purpose: event.purpose,
+        runnerId: event.runnerId,
+      };
+      const index = advanced.autoAuthorizedNetworks.findIndex((candidate) =>
+        candidate.authorizationId === entry.authorizationId);
+      return {
+        ...advanced,
+        autoAuthorizedNetworks: index < 0
+          ? [...advanced.autoAuthorizedNetworks, entry]
+          : advanced.autoAuthorizedNetworks.map((candidate, position) => position === index ? entry : candidate),
+      };
+    }
+
     case "run.status":
       return {
         ...advanced,
         ...runTimes(advanced, event.run),
+        // The snapshot the scheduler's takeover carries names the question
+        // and its persisted message the same way the queue's own confirmation
+        // did — the hand-off replays both events from cursor 0, and either
+        // one must be enough to draw the leading user row and to hand it
+        // over to the server's own record (W4).
+        prompt: event.run?.prompt ?? advanced.prompt,
+        userMessageId: event.run?.userMessageId ?? advanced.userMessageId,
+        // A terminal or running status has no wait to name. Only a blocked run
+        // carries one, and the value is cleared as soon as it moves on.
+        blockedReason: event.status === "blocked" ? event.run?.blockedReason : undefined,
+        // The opposite of the line above: the wait that ended the run survives
+        // it. Read from the snapshot every time rather than latched. The server
+        // writes it only at the terminal transition, so an in-flight snapshot
+        // that carries none means this run has nothing to report — keeping an
+        // earlier value would outlive the run it described (#1765).
+        endedOn: event.run?.endedOn,
         status: event.status,
         terminal: advanced.terminal || isTerminalRunStatus(event.status),
       };
@@ -234,15 +283,39 @@ export function reduceRunStream(
     }
 
     case "run.failed":
-      return { ...advanced, error: { code: event.errorCode, message: event.error } };
+      // The failure keeps the files the run had already written: the report's
+      // "driver cap" ends here, not as a cancellation, and the reader still
+      // needs to know what is waiting in the workspace.
+      return {
+        ...advanced,
+        error: { code: event.errorCode, message: event.error },
+        ...(event.files === undefined ? {} : { terminalFiles: event.files }),
+      };
 
-    case "run.cancelled":
+    case "run.cancelled": {
       // This type appears twice in the union with different payloads; both
-      // carry `reason`, and only one carries a run id.
-      return { ...advanced, cancelledReason: event.reason ?? TEXT.conversation.cancelledReason };
+      // carry `reason` and (since #1605) the workspace listing, and only the
+      // live one carries a run id. Keeping the id here is what lets the status
+      // line publish a file under the run that produced it.
+      const cancelledRunId = "runId" in event ? event.runId : undefined;
+      return {
+        ...advanced,
+        cancelledReason: event.reason ?? TEXT.conversation.cancelledReason,
+        ...(cancelledRunId === undefined ? {} : { runId: cancelledRunId }),
+        ...(event.files === undefined ? {} : { terminalFiles: event.files }),
+      };
+    }
 
     case "run.history.truncated":
       return { ...advanced, droppedEvents: advanced.droppedEvents + event.droppedEvents };
+
+    case "turn.continued": {
+      // The first event is the continuation itself; a later one carrying
+      // `stalled` only records that its one extra invocation also stopped on a
+      // preamble. It must not draw a second line.
+      if (event.stalled) return { ...advanced, continuationStalled: true };
+      return { ...advanced, continuedTurns: (advanced.continuedTurns ?? 0) + 1 };
+    }
 
     case "evolve_run.created":
       // The transcript draws nothing here, but the run cards at its foot do,
@@ -279,6 +352,18 @@ function newestTurn(state: RunStreamState): number {
  * that happens not to carry `finishedAt` is not news that the run is unfinished
  * again — and a run that was cancelled before it ever started reports the wait,
  * which is the only span it had.
+ *
+ * `startedAt` is the one exception to stickiness. A queued run's first
+ * snapshot has no `startedAt` — the run has not started — so the span
+ * anchors on `createdAt` to give a cancelled-before-start run its wait.
+ * But a run that later *does* start carries the real `startedAt` on its
+ * next snapshot (the scheduler writes it on the queued→running takeover),
+ * and keeping the queue-time anchor there would report the run's wait
+ * behind the previous turn as part of the turn's own work — the answer
+ * of the follow-up message measured from when it was pressed, not when
+ * the model began. So a snapshot that names its own `startedAt` always
+ * wins over the anchor, and only the anchor is sticky between snapshots
+ * that do not.
  */
 function runTimes(
   state: RunStreamState,
@@ -286,7 +371,9 @@ function runTimes(
 ): { finishedAt?: number; startedAt?: number } {
   const times: { finishedAt?: number; startedAt?: number } = {};
   if (run === undefined) return times;
-  const started = state.startedAt ?? timestampOf(run.startedAt ?? run.createdAt);
+  // The snapshot's own word beats the anchor: a run that started names when.
+  const snapshotStarted = timestampOf(run.startedAt);
+  const started = snapshotStarted ?? state.startedAt ?? timestampOf(run.createdAt);
   const finished = state.finishedAt ?? timestampOf(run.finishedAt);
   if (started !== undefined) times.startedAt = started;
   if (finished !== undefined) times.finishedAt = finished;

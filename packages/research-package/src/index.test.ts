@@ -5,7 +5,7 @@ import { Writable } from "node:stream";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createResearchPackage, createResearchPackageAsync, estimateResearchPackageBytes, importResearchPackage, importResearchPackageStreamed, inspectResearchPackage, jsonBytes, jsonByteLength, jsonDigest, parseJsonBytes, researchPackageArchiveBytes, researchPackageFits, researchPackageUploadBytes, resolveResearchPackageMaxBytes, writeResearchPackage, RESEARCH_PACKAGE_DEFAULT_MAX_BYTES, RESEARCH_PACKAGE_MAX_MAX_BYTES, RESEARCH_PACKAGE_MIN_MAX_BYTES, RESEARCH_PACKAGE_MAX_ENTRIES, sha256, type ResearchPackageExportProfile } from "./index.js";
+import { RESEARCH_PACKAGE_METADATA_TOO_LARGE_CODE, RESEARCH_PACKAGE_MAX_METADATA_BYTES, researchPackageMetadataTooLargeMessage, createResearchPackage, createResearchPackageAsync, estimateResearchPackageBytes, appendJsonTextSample, estimateResearchPackageDownloadBytes, jsonTextSample, researchPackageArchiveParts, RESEARCH_PACKAGE_DOWNLOAD_RATIO, RESEARCH_PACKAGE_OBJECT_DOWNLOAD_RATIO, importResearchPackage, importResearchPackageStreamed, type JsonTextSample, inspectResearchPackage, jsonBytes, jsonByteLength, jsonDigest, parseJsonBytes, researchPackageArchiveBytes, researchPackageFits, researchPackageUploadBytes, resolveResearchPackageMaxBytes, writeResearchPackage, RESEARCH_PACKAGE_DEFAULT_MAX_BYTES, RESEARCH_PACKAGE_MAX_MAX_BYTES, RESEARCH_PACKAGE_MIN_MAX_BYTES, RESEARCH_PACKAGE_MAX_ENTRIES, sha256, type ResearchPackageExportProfile } from "./index.js";
 import { createPluginScope } from "@sciencediscovery/plugin-sdk";
 import { researchPackagePlugin } from "./plugin.js";
 
@@ -33,6 +33,90 @@ test("incremental detail sizes preserve complete package estimates including tar
   const extra = details.reduce((sum, detail, index) => sum + jsonByteLength(detail, sizes) + (index ? 1 : 0), 0);
   assert.equal(estimateResearchPackageBytes(skeleton, undefined, extra), estimateResearchPackageBytes(input));
   assert.throws(() => estimateResearchPackageBytes(skeleton, undefined, -1), /size/i);
+});
+
+test("the download estimate describes the gzip file, not the uncompressed tar (#1347)", () => {
+  // A trajectory-heavy Session: the records JSON is the package. The dialog used to
+  // print that tar as `预计大小`, about four times larger than the gzip file saved.
+  const records = { sessions: Array.from({ length: 400 }, (_, session) => ({ id: `s${session}`,
+    messages: Array.from({ length: 12 }, (_, turn) => ({ role: turn % 2 ? "assistant" : "user",
+      content: `turn ${turn} of ${session}: ${"measured result ".repeat(8)}` })) })) };
+  const input = { source: { projectId: "p-download", title: "Download estimate" }, records };
+  const parts = researchPackageArchiveParts(input);
+  const downloaded = createResearchPackage(input).bytes.byteLength;
+  const estimate = estimateResearchPackageDownloadBytes(parts, records);
+  assert.ok(estimate < parts.archiveBytes, "the estimate is a compressed size, never the tar again");
+  assert.ok(Math.abs(estimate - downloaded) < downloaded * 0.5,
+    `JSON records: estimate ${estimate} vs the ${downloaded} B download of a ${parts.archiveBytes} B tar`);
+
+  // Object payloads are never read for the estimate, so they use the documented
+  // payload ratio. A text payload must still land in the same order of magnitude as
+  // its real download rather than being scaled as if it were the records JSON.
+  const payload = Buffer.from("value,label,note\n" + Array.from({ length: 4000 }, (_, row) =>
+    `${row},group-${row % 7},sample ${row * 2654435761 % 1000003}\n`).join(""));
+  const objectInput = { source: { projectId: "p-objects", title: "Payload estimate" }, records: { claims: [] },
+    objects: [{ path: `objects/${sha256(payload)}`, bytes: payload }] };
+  const objectParts = researchPackageArchiveParts(objectInput);
+  assert.equal(objectParts.objectBytes, payload.byteLength);
+  const objectDownload = createResearchPackage(objectInput).bytes.byteLength;
+  const objectEstimate = estimateResearchPackageDownloadBytes(objectParts, objectInput.records);
+  assert.ok(objectEstimate > objectDownload * 0.25 && objectEstimate < objectDownload * 3,
+    `text payload: estimate ${objectEstimate} vs download ${objectDownload}`);
+
+  // A preview measures trajectory details instead of keeping them and hands over only
+  // bounded JSON text; sampling that instead of the records must reach the same answer.
+  const measuredText = jsonTextSample(records.sessions, 64 * 1024);
+  assert.ok(measuredText.every((chunk) => typeof chunk === "string"), "the sample is text, never objects");
+  const withSample = estimateResearchPackageDownloadBytes({ ...parts, objectBytes: 0 }, { sessions: [] }, measuredText);
+  assert.ok(Math.abs(withSample - estimate) < estimate * 0.5,
+    `measured sample ${withSample} vs records ${estimate}`);
+
+  // The sample never exceeds the byte budget it was given, and the estimate enforces
+  // its own budget even when a caller hands over too much text (#1347 review).
+  const budget = 4096;
+  const bounded = jsonTextSample(records, budget);
+  const boundedBytes = bounded.reduce((sum, chunk) => sum + Buffer.byteLength(chunk), 0);
+  assert.ok(boundedBytes <= budget, `sample ${boundedBytes} must fit the ${budget} B budget`);
+  // Repeated appends cannot grow past the budget either, and only text is kept.
+  const sample: JsonTextSample = { text: [], bytes: 0 };
+  for (let append = 0; append < 5; append += 1) appendJsonTextSample(sample, records, budget);
+  assert.ok(sample.bytes <= budget, `accumulated sample ${sample.bytes} must fit ${budget} B`);
+  assert.equal(sample.text.reduce((sum, chunk) => sum + Buffer.byteLength(chunk), 0), sample.bytes);
+  assert.ok(sample.text.every((chunk) => typeof chunk === "string"), "no record object is retained");
+  const oversized = new Array<string>(200).fill("x".repeat(4096));
+  const clamped = estimateResearchPackageDownloadBytes(parts, { sessions: [] }, oversized);
+  assert.ok(Number.isSafeInteger(clamped) && clamped > 0 && clamped < parts.archiveBytes);
+
+  // Already-compressed payloads are not scaled as text: gzip keeps an image or a zip
+  // about as large as the tar carries it, and understating that would be worse than
+  // the overstatement this fix removes (#1347 review F3.3).
+  const opaqueEstimate = estimateResearchPackageDownloadBytes(objectParts, objectInput.records, [],
+    { text: 0, opaque: payload.byteLength });
+  const textEstimate = estimateResearchPackageDownloadBytes(objectParts, objectInput.records, [],
+    { text: payload.byteLength, opaque: 0 });
+  assert.ok(opaqueEstimate > textEstimate * 2,
+    `opaque ${opaqueEstimate} must stay near the tar while text ${textEstimate} shrinks`);
+  assert.ok(opaqueEstimate > (objectParts.archiveBytes - objectParts.recordsBytes) * 0.8);
+
+  // A caller's payload split can outlive the archive it described (a custom selection
+  // drops objects after they were seen). The share is clamped to the object payload
+  // the tar really carries, so the estimate never exceeds the archive (#1347 review).
+  const overReported = estimateResearchPackageDownloadBytes(objectParts, objectInput.records, [],
+    { text: payload.byteLength * 8, opaque: payload.byteLength * 8 });
+  assert.ok(overReported <= objectParts.archiveBytes,
+    `clamped estimate ${overReported} must stay within the ${objectParts.archiveBytes} B tar`);
+  assert.equal(estimateResearchPackageDownloadBytes(objectParts, objectInput.records, [],
+    { text: 0, opaque: payload.byteLength * 8 }), estimateResearchPackageDownloadBytes(objectParts, objectInput.records, [],
+    { text: 0, opaque: payload.byteLength }));
+
+  // Without the records the estimate still scales the tar the preview already knows,
+  // using the documented whole-archive ratio: no build, no compression.
+  assert.equal(estimateResearchPackageDownloadBytes(parts), Math.round(parts.archiveBytes * RESEARCH_PACKAGE_DOWNLOAD_RATIO));
+  assert.equal(RESEARCH_PACKAGE_DOWNLOAD_RATIO, 0.25);
+  assert.equal(RESEARCH_PACKAGE_OBJECT_DOWNLOAD_RATIO, 0.3);
+  assert.equal(estimateResearchPackageDownloadBytes({ archiveBytes: 0, recordsBytes: 0, objectBytes: 0, memberBytes: 0 }, {}), 0);
+  assert.throws(() => estimateResearchPackageDownloadBytes({ archiveBytes: -1, recordsBytes: 0, objectBytes: 0, memberBytes: 0 }), /archive size/i);
+  assert.throws(() => estimateResearchPackageDownloadBytes({ archiveBytes: 1.5, recordsBytes: 0, objectBytes: 0, memberBytes: 0 }), /archive size/i);
 });
 
 test("exports and imports a deterministic evidence package", () => {
@@ -272,4 +356,81 @@ test("the streaming writer refuses an over-cap package before writing anything",
   await assert.rejects(() => writeResearchPackage(input, sink, size - 1), /exceeds the archive size limit/);
   assert.equal(chunks.length, 0, "nothing reached the sink");
   await assert.doesNotReject(() => writeResearchPackage(input, sink, size));
+});
+
+
+test("refuses to write a package whose records.json the importer could not read back", async () => {
+  // #1539: a complete export with the full trajectory inlines it into records.json,
+  // and the streamed importer reads that entry whole under its own bound. Writing it
+  // anyway hands the user a package this build cannot inspect or import.
+  const input = { source: { projectId: "p1", sessionIds: ["s1"], title: "Too big" },
+    records: { pad: "x".repeat(RESEARCH_PACKAGE_MAX_METADATA_BYTES) } };
+
+  const refusal = (error: unknown) => {
+    const refused = error as { code?: string; message?: string; recordsBytes?: number };
+    assert.equal(refused.code, "RESEARCH_PACKAGE_METADATA_TOO_LARGE");
+    assert.equal(refused.recordsBytes! > RESEARCH_PACKAGE_MAX_METADATA_BYTES, true);
+    // The message has to name the bound and a way under it, or the user is left with
+    // "too large" and nothing to do. The writers cannot see which controls the caller
+    // used, so the sentence they raise offers the selection-neutral remedy; the API
+    // preflights, which do know, add the trajectory-specific one.
+    assert.match(refused.message ?? "", /64 MiB/u);
+    assert.match(refused.message ?? "", /narrower selection/u);
+    assert.doesNotMatch(refused.message ?? "", /full trajectory turned off/u);
+    return true;
+  };
+
+  assert.throws(() => createResearchPackage(input), refusal);
+
+  const chunks: Buffer[] = [];
+  const sink = new Writable({ write(chunk, _encoding, done) { chunks.push(Buffer.from(chunk as Buffer)); done(); } });
+  await assert.rejects(async () => { await writeResearchPackage(input, sink); }, refusal);
+  assert.equal(chunks.length, 0, "the streamed writer must not have written a byte");
+});
+
+test("only the internal capture may write records.json past the bound", () => {
+  // #1539: the frozen snapshot a continuation or branch captures is not a download.
+  // Without this switch a session whose records exceed the bound could not be
+  // continued at all; with it the capture still writes, while every path a user
+  // reaches keeps refusing because none of them passes it.
+  const records = { sessions: [{ blob: "a".repeat(RESEARCH_PACKAGE_MAX_METADATA_BYTES + 1) }] };
+  const input = { source: { projectId: "p", title: "over" }, records };
+
+  assert.throws(
+    () => createResearchPackage(input),
+    (error: unknown) => (error as { code?: string }).code === RESEARCH_PACKAGE_METADATA_TOO_LARGE_CODE,
+    "a caller that does not ask for the exception still gets the refusal",
+  );
+
+  const internal = createResearchPackage(input, undefined, { allowOverMetadataBound: true });
+  assert.equal(internal.receipt.packageChecksum.length, 64);
+  // Structurally a complete package, not a partial write: the inspection reads the
+  // archive back and finds the over-bound records entry in its inventory.
+  const inspected = inspectResearchPackage(internal.bytes);
+  assert.equal(inspected.valid, true);
+  const recordsEntry = inspected.manifest.inventory.find((entry) => entry.kind === "records")!;
+  assert.equal(recordsEntry.path, "records.json");
+  assert.ok(recordsEntry.sizeBytes > RESEARCH_PACKAGE_MAX_METADATA_BYTES, "the entry really is over the bound");
+});
+
+test("the refusal never prints the limit as the size it exceeded", () => {
+  // The message fires for any selection above the bound, so the displayed size has to
+  // stay strictly above the displayed limit in the band a real selection hits first.
+  for (const over of [1, 512 * 1024, 1024 * 1024 - 1]) {
+    const message = researchPackageMetadataTooLargeMessage(RESEARCH_PACKAGE_MAX_METADATA_BYTES + over, true);
+    const shown = /this selection would be (\d+) MiB/u.exec(message)?.[1];
+    const limit = /larger than (\d+) MiB/u.exec(message)?.[1];
+    assert.ok(shown !== undefined && limit !== undefined, message);
+    assert.ok(Number(shown) > Number(limit), `"${message}" reads as its own limit`);
+  }
+});
+
+test("a selection with no trajectory is not told to turn one off", () => {
+  // A `necessary` export never had a trajectory, so that remedy would name a control
+  // the caller never saw. The neutral sentence offers a remedy that exists.
+  const withoutTrajectory = researchPackageMetadataTooLargeMessage(RESEARCH_PACKAGE_MAX_METADATA_BYTES + 1, false);
+  assert.doesNotMatch(withoutTrajectory, /full trajectory turned off/u);
+  assert.match(withoutTrajectory, /narrower selection/u);
+  const withTrajectory = researchPackageMetadataTooLargeMessage(RESEARCH_PACKAGE_MAX_METADATA_BYTES + 1, true);
+  assert.match(withTrajectory, /full trajectory turned off/u);
 });

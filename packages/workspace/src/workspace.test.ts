@@ -1001,11 +1001,25 @@ test("project artifact tools declare, list, and read catalog entries", async () 
     sourcePath: "outputs/result",
     version: 1,
   };
+  const foreignArtifact = {
+    ...artifact,
+    createdInSessionId: "session-0",
+    createdInSessionTitle: "Earlier work",
+    id: "artifact-foreign",
+  };
+  const foreignVersion = { ...version, artifactId: foreignArtifact.id, id: "version-4", version: 4 };
   const tools = createWorkspaceTools(process.cwd(), {
     declareArtifact: async (input) => {
       calls.push(input);
       if (input.path === "outputs/alias") assert.equal(await readFile(resolve(aliasWorkspace, input.path), "utf8"), "existing output");
       if (input.path === "outputs/missing") throw new Error("missing file");
+      if (input.path === "outputs/continued") {
+        return {
+          artifact: foreignArtifact,
+          continuedFrom: { sessionId: "session-0", sessionTitle: "Earlier work", version: 3 },
+          version: foreignVersion,
+        };
+      }
       return { artifact, version };
     },
     enabledConnectorIds: [],
@@ -1032,7 +1046,7 @@ test("project artifact tools declare, list, and read catalog entries", async () 
     properties: Record<string, unknown>;
     required?: string[];
   };
-  assert.deepEqual(Object.keys(declareSchema.properties).sort(), ["artifact_id", "artifacts", "base_version_id", "description", "force_new_version", "name", "path", "paths"]);
+  assert.deepEqual(Object.keys(declareSchema.properties).sort(), ["artifact_id", "artifacts", "base_version_id", "description", "force_new_version", "name", "new_artifact", "path", "paths"]);
   assert.deepEqual(declareSchema.required ?? [], []);
   assert.deepEqual(
     declareSchema.properties.paths,
@@ -1050,6 +1064,14 @@ test("project artifact tools declare, list, and read catalog entries", async () 
   assert.equal(declaredPayload.artifact_id, "artifact-1");
   assert.equal(declaredPayload.version_id, "version-1");
   assert.equal("artifacts" in declaredPayload, false, "single-path response retains its original top-level shape");
+  assert.equal("continuedFrom" in declaredPayload, false, "a version in the open Session's own chain is not a continuation");
+
+  // A continuation of another Session's Artifact discloses where the chain came
+  // from, so a foreign v4 is not presented as this conversation's first product.
+  const continued = await declare.execute("declare-continued", { path: "outputs/continued" });
+  const continuedPayload = JSON.parse(continued.content[0]?.type === "text" ? continued.content[0].text : "{}") as Record<string, unknown>;
+  assert.deepEqual(continuedPayload.continuedFrom, { sessionId: "session-0", sessionTitle: "Earlier work", version: 3 });
+  assert.equal(continuedPayload.version, 4);
 
   const batch = await declare.execute("declare-batch", {
     description: "ignored for batch",
@@ -1059,6 +1081,7 @@ test("project artifact tools declare, list, and read catalog entries", async () 
   });
   assert.deepEqual(calls, [
     { path: "outputs/result" },
+    { path: "outputs/continued" },
     { path: "outputs/first" },
     { path: "outputs/missing" },
     { path: "outputs/last" },
@@ -1102,8 +1125,26 @@ test("project artifact tools declare, list, and read catalog entries", async () 
   await assert.rejects(declare.execute("revision", { artifact_id: "artifact-1", base_version_id: "version-1", ...alias }), /cannot rename or batch/);
   await declare.execute("revision", { artifact_id: "artifact-1", base_version_id: "version-1", path: "edit.dat" });
   assert.deepEqual(calls.at(-1), { artifactId: "artifact-1", baseVersionId: "version-1", toolCallId: "revision", path: "edit.dat" });
+  await assert.rejects(
+    declare.execute("new-with-revision", { artifact_id: "artifact-1", base_version_id: "version-1", new_artifact: true, path: "edit.dat" }),
+    /new_artifact cannot be combined/,
+  );
   await declare.execute("revision-forced", { artifact_id: "artifact-1", base_version_id: "version-1", force_new_version: true, path: "edit.dat" });
   assert.deepEqual(calls.at(-1), { artifactId: "artifact-1", baseVersionId: "version-1", forceNewVersion: true, toolCallId: "revision-forced", path: "edit.dat" });
+  // The other half of the conflict message's choice: publish as a new Artifact.
+  const created = await declare.execute("declare-new", { new_artifact: true, path: "outputs/new" });
+  assert.deepEqual(calls.at(-1), { forceNewArtifact: true, path: "outputs/new" });
+  assert.equal(JSON.parse(created.content[0]?.type === "text" ? created.content[0].text : "{}").artifact_id, "artifact-1");
+  const batchNew = await declare.execute("declare-batch-new", { new_artifact: true, paths: ["outputs/new-a", "outputs/continued"] });
+  assert.deepEqual(calls.slice(-2), [
+    { forceNewArtifact: true, path: "outputs/new-a" },
+    { forceNewArtifact: true, path: "outputs/continued" },
+  ]);
+  const batchNewPayload = JSON.parse(batchNew.content[0]?.type === "text" ? batchNew.content[0].text : "{}") as {
+    artifacts: Array<Record<string, unknown>>;
+  };
+  assert.equal("continuedFrom" in batchNewPayload.artifacts[0]!, false);
+  assert.deepEqual(batchNewPayload.artifacts[1]?.continuedFrom, { sessionId: "session-0", sessionTitle: "Earlier work", version: 3 });
   const listed = await list.execute("list", {});
   assert.match(listed.content[0]?.type === "text" ? listed.content[0].text : "", /llm_declared/);
   const readResult = await read.execute("read", { name: "result" });
@@ -2072,6 +2113,9 @@ test("subagent tools preserve structured governance inputs", async () => {
     // clamps 300 or 900 to the engine ceiling the effective value is lower.
     subagent_turn_budget: { configured: 900, effective: 900 },
     subagent_status: "completed",
+    // Every stop now carries its reason, not only the three the old contract
+    // listed, so a consumer that reads only this field sees it here too (#1893).
+    subagent_stop_reason: "completed",
     subagent_token_usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 },
     turnCount: 1,
     usage: { inputTokens: 20, outputTokens: 5, totalTokens: 25 },
@@ -2725,6 +2769,92 @@ test("Shell progress observation failures and aborts preserve execution semantic
   assert.equal(logs, 1, "ordinary calls do not read live logs");
 });
 
+test("run_shell foreground wait preserves the full wait_ms budget across a clock tick before the first wait", async () => {
+  const job = { id: "job", state: "running" } as import("@sciencediscovery/schema").AgentShellExecution;
+  const completed = { id: "job", state: "completed" } as import("@sciencediscovery/schema").AgentShellExecution;
+  const waits: number[] = [];
+  let waitResult = job;
+  const tools = createWorkspaceTools(process.cwd(), {
+    enabledConnectorIds: [], executePython: async () => { throw new Error("unused"); },
+    executeShell: async () => { throw new Error("unused"); },
+    shellExecutions: {
+      start: async () => job,
+      wait: async (_id, ms) => { waits.push(ms); return waitResult; },
+      logs: async () => ({ chunks: [], nextCursor: 0, retentionTruncated: false, truncated: false }),
+      get: async () => waitResult, list: () => [waitResult], cancel: async () => waitResult,
+    },
+  });
+  const shell = tools.find((tool) => tool.name === "run_shell")!;
+  const originalNow = Date.now;
+  let now = 1_000;
+  Date.now = () => now++;
+  try {
+    await shell.execute("foreground-plain", { command: "echo next", wait_ms: 5 });
+    assert.deepEqual(waits, [5]);
+
+    waits.length = 0;
+    waitResult = completed;
+    await shell.execute("foreground-progress", { command: "echo next", wait_ms: 5 }, undefined, () => {});
+    assert.deepEqual(waits, [5]);
+
+    waits.length = 0;
+    waitResult = job;
+    await shell.execute("foreground-zero-plain", { command: "echo next", wait_ms: 0 });
+    assert.deepEqual(waits, [0]);
+
+    waits.length = 0;
+    await shell.execute("foreground-zero-progress", { command: "echo next", wait_ms: 0 }, undefined, () => {});
+    assert.deepEqual(waits, [0]);
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
+test("run_shell foreground progress polling clamps waits to 250 ms and decrements remaining budget deterministically", async () => {
+  const job = { id: "job", state: "running" } as import("@sciencediscovery/schema").AgentShellExecution;
+  const waits: number[] = [];
+  let now = 10_000;
+  const tools = createWorkspaceTools(process.cwd(), {
+    enabledConnectorIds: [], executePython: async () => { throw new Error("unused"); },
+    executeShell: async () => { throw new Error("unused"); },
+    shellExecutions: {
+      start: async () => job,
+      wait: async (_id, ms) => {
+        waits.push(ms);
+        now += ms;
+        return job;
+      },
+      logs: async () => ({ chunks: [], nextCursor: 0, retentionTruncated: false, truncated: false }),
+      get: async () => job, list: () => [job], cancel: async () => job,
+    },
+  });
+  const shell = tools.find((tool) => tool.name === "run_shell")!;
+  const originalNow = Date.now;
+  Date.now = () => now;
+  try {
+    await shell.execute("clamped", { command: "echo poll", wait_ms: 600 }, undefined, () => {});
+    assert.deepEqual(waits, [250, 250, 100]);
+
+    waits.length = 0;
+    now = 20_000;
+    let readsAfterFirstWait = 0;
+    Date.now = () => {
+      const current = now;
+      if (waits.length >= 1) {
+        readsAfterFirstWait += 1;
+        // Tick past the deadline after the first boundary check so a redundant
+        // second Date.now() read before wait #2 would pass 0 instead of 1.
+        if (readsAfterFirstWait === 1) now += 1;
+      }
+      return current;
+    };
+    await shell.execute("boundary", { command: "echo boundary", wait_ms: 251 }, undefined, () => {});
+    assert.deepEqual(waits, [250, 1]);
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
 test("the workspace scan skips tooling directories so its budget goes to the Agent's own files", async (context) => {
   const root = resolve(process.cwd(), ".tmp", `workspace-scan-${process.pid}-${Date.now()}`);
   context.after(() => rm(root, { force: true, recursive: true }));
@@ -2774,4 +2904,77 @@ test("findWindowsReservedDeviceSegment walks a path on both separators", () => {
   assert.equal(findWindowsReservedDeviceSegment(root, at("CON/notes.txt")), "CON");
   assert.equal(findWindowsReservedDeviceSegment(root, at("nul.dir/x.csv")), "nul.dir");
   assert.equal(findWindowsReservedDeviceSegment(root, at("notes/conifer.csv")), undefined);
+});
+
+test("a wall-clock timeout reports a reason distinct from its status (#1893)", async () => {
+  const timestamp = new Date().toISOString();
+  const tools = createWorkspaceTools(process.cwd(), {
+    enabledConnectorIds: [],
+    executePython: async () => { throw new Error("not used"); },
+    runSubagent: async (input): Promise<Subagent> => ({
+      createdAt: timestamp,
+      error: "Subagent exceeded its 1200 second wall-clock timeout",
+      effectiveMaxTurns: 128,
+      id: "subagent-wall-clock",
+      input,
+      maxTurns: 300,
+      parentTurnId: "turn-1",
+      sessionId: "session-1",
+      status: "timed_out",
+      steps: [],
+      timeoutSeconds: 1200,
+      turnCount: 6,
+    }),
+  });
+  const task = tools.find((candidate) => candidate.name === "task");
+  assert.ok(task);
+
+  const result = await task.execute("task-call", { description: "Slow", prompt: "Take your time." });
+  const summary = JSON.parse((result.content[0] as { text: string }).text) as Record<string, unknown>;
+
+  assert.equal(summary.status, "timed_out");
+  assert.equal(summary.stopReason, "wall_clock_capped");
+  assert.notEqual(summary.stopReason, summary.status);
+  // Emitted for every stop, so a consumer that reads only this field has it.
+  assert.equal(summary.subagent_stop_reason, "wall_clock_capped");
+});
+
+test("a child that stopped on its turn budget says so even when it reports completed (#1893)", async () => {
+  const timestamp = new Date().toISOString();
+  const summarize = async (turnCount: number): Promise<Record<string, unknown>> => {
+    const tools = createWorkspaceTools(process.cwd(), {
+      enabledConnectorIds: [],
+      executePython: async () => { throw new Error("not used"); },
+      runSubagent: async (input): Promise<Subagent> => ({
+        createdAt: timestamp,
+        effectiveMaxTurns: 9,
+        id: `subagent-${turnCount}`,
+        input,
+        maxTurns: 9,
+        parentTurnId: "turn-1",
+        sessionId: "session-1",
+        status: "completed",
+        steps: [],
+        timeoutSeconds: DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
+        turnCount,
+      }),
+    });
+    const task = tools.find((candidate) => candidate.name === "task");
+    assert.ok(task);
+    const result = await task.execute("task-call", { description: "Work", prompt: "Do the work." });
+    return JSON.parse((result.content[0] as { text: string }).text) as Record<string, unknown>;
+  };
+
+  const onCeiling = await summarize(9);
+  assert.equal(onCeiling.status, "completed");
+  assert.equal(onCeiling.stopReason, "turn_capped");
+  assert.equal(onCeiling.subagent_stop_reason, "turn_capped");
+  assert.deepEqual(onCeiling.subagent_turn_budget, { configured: 9, effective: 9 });
+
+  // Below the ceiling the same status stays `completed`, so the distinction is
+  // the budget comparison rather than the status (#1893).
+  const belowCeiling = await summarize(6);
+  assert.equal(belowCeiling.status, "completed");
+  assert.equal(belowCeiling.stopReason, "completed");
+  assert.equal(belowCeiling.subagent_stop_reason, "completed");
 });

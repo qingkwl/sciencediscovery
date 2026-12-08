@@ -25,7 +25,7 @@
  * answer would let a spec pass while the app was calling an endpoint nobody
  * taught the mock about.
  */
-import type { Page, Route } from "@playwright/test";
+import type { Locator, Page, Route } from "@playwright/test";
 
 export const TOKEN = "e2e-token";
 export const TOKEN_STORAGE_KEY = "sciencediscovery-token";
@@ -68,6 +68,9 @@ export interface SessionRecord {
   projectId: string;
   title: string;
   updatedAt: string;
+  /** An imported evidence snapshot, which the composer's upload refusal reads
+   *  as read-only. Only the role and state matter to `isEvidenceSessionReadOnly`. */
+  researchSnapshot?: { role?: string; state?: string };
 }
 
 /** The title the service stores for a Session nobody has written in yet. */
@@ -111,10 +114,19 @@ export interface MockOptions {
   overrides?: Record<string, unknown>;
   projects?: ProjectRecord[];
   sessions?: SessionRecord[];
+  /** The hits `GET /api/search` holds, already in the shape the route answers.
+   *  The mock matches them the way the service does — a hit whose `label` or
+   *  `snippet` contains the query — so a spec can type a word and watch the
+   *  list narrow, and a query nothing matches answers an empty list. */
+  search?: { hasMore?: boolean; results: JsonRecord[]; total?: number };
   artifacts?: unknown[];
   /** One Session's outputs, for the cases where the panel has to draw more
    *  than one group. Takes precedence over `artifacts` for that Session. */
   artifactsBySession?: Record<string, unknown[]>;
+  /** The recorded executions behind `GET .../execution-runs`, keyed by Session
+   *  id. They say which files each execution wrote, which is what a turn's file
+   *  list is read from; a Session with no entry ran nothing. */
+  executionRunsBySession?: Record<string, unknown[]>;
   /** The bytes behind `GET .../artifact-versions/:id/content`, keyed by version
    *  id. A version with no entry reads as empty. */
   artifactContents?: Record<string, string>;
@@ -145,6 +157,9 @@ export interface MockOptions {
     neo4jUser?: string;
   };
   files?: unknown[];
+  /** Hold the upload answer for this long, so a spec can exercise a gesture
+   *  that arrives while another batch is still on the wire. */
+  uploadDelayMs?: number;
   /** The runs each Session already took, keyed by Session id. A Session with no
    *  entry has taken none, which is the fresh workspace every other spec opens
    *  on. The transcript is rebuilt from these alone — the stored messages stay
@@ -197,6 +212,9 @@ export interface MockOptions {
   };
   mcpServers?: JsonRecord[];
   mcpSources?: JsonRecord[];
+  /** Providers the catalog already has, for the add-model form's reuse path
+   *  (same baseUrl/presetId) and the proxy policy that comes with it. */
+  providers?: JsonRecord[];
   timeouts?: Record<string, number>;
   projectSettings?: JsonRecord;
   /** The entries `GET /api/remote-hosts/ssh-config` offers to import. */
@@ -222,7 +240,8 @@ export interface MockOptions {
   /** What `POST /api/mcp/servers/:id/test` answers. The default is a healthy
    *  server; `error` is the provider's own refusal, not an HTTP failure. */
   mcpTest?: "error" | "ok";
-  /** What `POST /api/models/:id/test` answers. */
+  /** What `POST /api/models/:id/test` and the draft probe
+   *  `POST /api/providers/test-connection` answer. */
   modelTest?: { category?: string; latencyMs?: number; message?: string; ok: boolean };
   /** The sandbox network policy behind 设置 › 网络. 开放网络 by default, so a
    *  spec can save something by moving to 无网络 — the only info-tone notice the
@@ -254,7 +273,7 @@ export interface MockState {
   connectors: JsonRecord[];
   files: unknown[];
   mcpServers: JsonRecord[];
-  /** The settings row behind 设置 › 科学记忆 and the state read beside it. */
+  /** 设置 › 科学记忆 and the state read beside it. */
   memorySettings: {
     backend: string;
     enabled: boolean;
@@ -263,6 +282,9 @@ export interface MockState {
     neo4jHttp: string;
     neo4jUser: string;
   };
+  /** The mutable graph cards read: a delete removes one record, so the same
+   *  citation opens the card's not-found state afterwards. */
+  memoryHits: JsonRecord[];
   models: ModelRecord[];
   overrides: Record<string, unknown>;
   projectSettings: JsonRecord;
@@ -291,6 +313,8 @@ export interface MockState {
   timeouts: Record<string, number>;
   /** Names the upload route refuses, per file. See `MockOptions.uploadRejects`. */
   uploadRejects: string[];
+  /** How long the upload route holds its answer. See `MockOptions.uploadDelayMs`. */
+  uploadDelayMs: number;
 }
 
 export interface Mock {
@@ -323,6 +347,41 @@ export const INBOX_PROJECT: ProjectRecord = {
   name: "未归档",
   updatedAt: UPDATED_AT,
 };
+
+/**
+ * The trajectory board's read side for one Session: one request, its prompt,
+ * an assistant reply, a tool call and its result. Deterministic so a spec can
+ * name the rows it expects.
+ */
+export function trajectoryFixture(sessionId: string) {
+  const agentId = `main:${sessionId}`;
+  const base = { agentId, contextId: "context:one", timestamp: CREATED_AT, turn: 1 };
+  const answer = { id: "entry-1", kind: "output", eventType: "model.completed", label: "model.completed", ...base };
+  const call = { id: "entry-2", kind: "tool", eventType: "tool.started", label: "run_shell", ...base };
+  const result = { id: "entry-3", kind: "tool", eventType: "tool.completed", label: "run_shell", endTime: UPDATED_AT, ...base };
+  return {
+    index: {
+      schemaVersion: 1, sessionId, capturedAt: UPDATED_AT,
+      agents: [{ id: agentId, label: "Main Agent" }],
+      entries: [answer, call, result], warnings: [],
+    },
+    requests: [{
+      id: "context:one", agentId, turn: 1, first: true,
+      systemPrompt: "你是科研助手。", toolCount: 1, messageCount: 3,
+      rows: [{ kind: "user", text: "读取结构文件", position: 0 }],
+    }],
+    details: {
+      "entry-1": {
+        entry: answer,
+        value: { result: "已读取" },
+        context: {
+          input: { systemPrompt: "你是科研助手。", history: [{ role: "user", content: "读取结构文件" }], tools: [] },
+          blocks: [], assembly: {}, state: {},
+        },
+      },
+    } as Record<string, unknown>,
+  };
+}
 
 export function makeSession(over: Partial<SessionRecord> = {}): SessionRecord {
   return {
@@ -386,6 +445,7 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       neo4jUser: "",
       ...(options.memorySettings ?? {}),
     },
+    memoryHits: structuredClone(options.memory?.hits ?? []),
     models: [...(options.models ?? [DEFAULT_MODEL])],
     overrides: { ...options.overrides },
     projectSettings: {
@@ -395,7 +455,7 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       ...(options.projectSettings ?? {}),
     },
     projects: [...(options.projects ?? [DEFAULT_PROJECT])],
-    providers: [],
+    providers: structuredClone(options.providers ?? []),
     reviewer: {
       reviews: structuredClone(options.reviewer?.reviews ?? []),
       sessionSettings: structuredClone(options.reviewer?.sessionSettings ?? {}),
@@ -410,8 +470,10 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
     jiuwenSwarmSkills: structuredClone(options.jiuwenSwarmSkills ?? []),
     specialists: [...(options.specialists ?? [])],
     uploadRejects: [...(options.uploadRejects ?? [])],
+    // What a fresh data directory reports: the shipped defaults.
+    uploadDelayMs: options.uploadDelayMs ?? 0,
     timeouts: {
-      gatewayIdleTimeoutMs: 240_000,
+      gatewayIdleTimeoutMs: 900_000,
       gatewayTurnTimeoutMs: 0,
       kernelIdleTimeoutMs: 0,
       permissionWaitTimeoutMs: 0,
@@ -528,8 +590,9 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
 
       if (path === "/api/providers" && method === "POST") {
         const input = JSON.parse(body ?? "{}") as Record<string, unknown>;
-        // The form saves before testing and again before continuing, so the
-        // server's own idempotence is part of what this mock has to reproduce.
+        // A save reuses the provider that already answers this endpoint, so
+        // the server's own idempotence is part of what this mock reproduces.
+        // 测试连接 no longer reaches this route: it probes the draft.
         const existing = state.providers.find(
           (entry) => entry.baseUrl === input.baseUrl && entry.presetId === input.presetId,
         );
@@ -550,6 +613,18 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
 
       if (path === "/api/providers/preview-models" && method === "POST") {
         return json(route, 200, { models: [] });
+      }
+
+      // The draft probe of the add-model form. Like the server it answers with
+      // the connectivity result and records no provider or model; the spec
+      // asserts that through `mock.calls`.
+      if (path === "/api/providers/test-connection" && method === "POST") {
+        return json(route, 200, options.modelTest ?? {
+          category: "ok",
+          latencyMs: 12,
+          message: "",
+          ok: true,
+        });
       }
 
       const providerModel = /^\/api\/providers\/([^/]+)\/models$/.exec(path);
@@ -772,7 +847,13 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
         const index = state.mcpServers.findIndex((entry) => entry.id === mcpServer[1]);
         if (index === -1) return json(route, 404, { error: "mcp server not found" });
         if (method === "PUT") {
-          state.mcpServers[index] = { ...state.mcpServers[index], ...JSON.parse(body ?? "{}") };
+          const patch = JSON.parse(body ?? "{}");
+          const updated = { ...state.mcpServers[index], ...patch };
+          // The product derives readiness from enablement and its latest check.
+          if (typeof patch.enabled === "boolean") {
+            updated.status = !updated.enabled ? "disabled" : updated.error ? "error" : updated.checkedAt ? "ready" : "untested";
+          }
+          state.mcpServers[index] = updated;
           return json(route, 200, state.mcpServers[index]);
         }
         if (method === "DELETE") {
@@ -786,7 +867,19 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       }
 
       if (path === "/api/timeout-settings" && method === "PUT") {
-        state.timeouts = JSON.parse(body ?? "{}") as Record<string, number>;
+        const next = JSON.parse(body ?? "{}") as Record<string, number>;
+        const idle = next.gatewayIdleTimeoutMs ?? 0;
+        const turn = next.gatewayTurnTimeoutMs ?? 0;
+        // The product's store refuses a finite turn limit below a finite idle
+        // limit (`normalizeTimeoutSettings` in services/api/src/store/settings.ts).
+        // The mock answers like that store, so a page that skips its own check
+        // fails here instead of only in production.
+        if (idle > 0 && turn > 0 && turn < idle) {
+          return json(route, 400, {
+            error: "gatewayTurnTimeoutMs must be greater than or equal to gatewayIdleTimeoutMs when both timeouts are finite",
+          });
+        }
+        state.timeouts = next;
         return json(route, 200, state.timeouts);
       }
 
@@ -797,6 +890,29 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       if (path === "/api/sandbox-network-settings" && method === "PUT") {
         state.sandboxNetwork = JSON.parse(body ?? "{}") as MockState["sandboxNetwork"];
         return json(route, 200, state.sandboxNetwork);
+      }
+
+      if (path === "/api/search" && method === "GET") {
+        // The route matches names, titles and message bodies; a content hit is
+        // still a Session hit and carries the matching line in `snippet`. The
+        // fixture filters on what the row would show, including that snippet.
+        // It does answer hits for an archived Session and for its artifacts —
+        // the `archived` flag exists for a client that marks them — so a
+        // fixture proving the page's own rule seeds one and watches it disappear.
+        const term = (url.searchParams.get("q") ?? "").trim().toLowerCase();
+        const hits = options.search?.results ?? [];
+        const results = term === ""
+          ? hits
+          : hits.filter((hit) => `${String(hit.label ?? "")}\n${String(hit.snippet ?? "")}`.toLowerCase().includes(term));
+        const limit = Number(url.searchParams.get("limit") ?? 20);
+        const offset = Number(url.searchParams.get("offset") ?? 0);
+        return json(route, 200, {
+          hasMore: options.search?.hasMore ?? false,
+          limit,
+          offset,
+          results: results.slice(offset, offset + limit),
+          total: options.search?.total ?? results.length,
+        });
       }
 
       if (path === "/api/projects" && method === "GET") {
@@ -837,14 +953,56 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
           return json(route, 200, state.sessions.filter((entry) => entry.projectId === projectId));
         }
         if (method === "POST") {
+          const input = JSON.parse(body ?? "{}") as Partial<SessionRecord>;
           const created = makeSession({
+            ...input,
             id: `session-${state.sessions.length + 1}`,
             projectId,
-            title: UNTITLED_TITLE,
+            title: input.title ?? UNTITLED_TITLE,
           });
           state.sessions.push(created);
           return json(route, 201, created);
         }
+      }
+
+      const trajectoryExport = /^\/api\/sessions\/([^/]+)\/trajectory\/export$/.exec(path);
+      if (trajectoryExport && method === "GET") {
+        const session = state.sessions.find((entry) => entry.id === trajectoryExport[1]);
+        if (!session) return json(route, 404, { error: "Session not found" });
+        // The shape the API streams: a trajectory line, entries, a complete
+        // line. One of each is enough for a spec that checks the file's ends.
+        return route.fulfill({
+          body: `${JSON.stringify({ type: "trajectory", schemaVersion: 1, sessionId: session.id, capturedAt: CREATED_AT, agents: [], entries: [], warnings: [] })}\n${JSON.stringify({ type: "complete", entries: 0, capturedAt: CREATED_AT })}\n`,
+          headers: {
+            "content-disposition": "attachment; filename=trajectory.ndjson",
+            "content-type": "application/x-ndjson",
+          },
+          status: 200,
+        });
+      }
+
+      const trajectoryIndex = /^\/api\/sessions\/([^/]+)\/trajectory$/.exec(path);
+      if (trajectoryIndex && method === "GET") {
+        const session = state.sessions.find((entry) => entry.id === trajectoryIndex[1]);
+        if (!session) return json(route, 404, { error: "Session not found" });
+        return json(route, 200, trajectoryFixture(session.id).index);
+      }
+      const trajectoryDetail = /^\/api\/sessions\/([^/]+)\/trajectory\/detail$/.exec(path);
+      if (trajectoryDetail && method === "GET") {
+        const id = new URL(route.request().url()).searchParams.get("id") ?? "";
+        const detail = trajectoryFixture(trajectoryDetail[1]!).details[id];
+        return detail === undefined
+          ? json(route, 404, { error: "Trajectory entry not found" })
+          : json(route, 200, detail);
+      }
+      const trajectoryInputs = /^\/api\/sessions\/([^/]+)\/trajectory\/input-rows$/.exec(path);
+      if (trajectoryInputs && method === "GET") {
+        const ids = new Set(new URL(route.request().url()).searchParams.getAll("ids").flatMap((value) => value.split(",")));
+        const fixture = trajectoryFixture(trajectoryInputs[1]!);
+        return json(route, 200, {
+          schemaVersion: 1, sessionId: trajectoryInputs[1],
+          requests: fixture.requests.filter((request) => ids.has(request.id)),
+        });
       }
 
       const sessionRoute = /^\/api\/sessions\/([^/]+)$/.exec(path);
@@ -1033,6 +1191,11 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
         return json(route, 200, perSession ?? state.artifacts);
       }
 
+      const executions = /^\/api\/sessions\/([^/]+)\/execution-runs$/.exec(path);
+      if (executions && method === "GET") {
+        return json(route, 200, options.executionRunsBySession?.[executions[1]!] ?? []);
+      }
+
       if (path === "/api/memory/settings" && method === "GET") {
         return json(route, 200, state.memorySettings);
       }
@@ -1057,13 +1220,30 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       }
 
       if (path === "/api/memory/query/by-node-type" && method === "POST") {
-        const hits = options.memory?.hits ?? [];
+        const hits = state.memoryHits;
         return json(route, 200, {
           hits,
           total: hits.length,
           truncated: options.memory?.truncated ?? false,
           ...(options.memory?.reason === undefined ? {} : { reason: options.memory.reason }),
         });
+      }
+
+      if (path === "/api/memory/delete/node" && method === "POST") {
+        const input = JSON.parse(body ?? "{}") as {
+          node_id?: string;
+          node_type?: string;
+          session_id?: string;
+        };
+        if (input.node_type !== "Evidence" || typeof input.node_id !== "string") {
+          return json(route, 400, { code: "node_type_not_deletable", error: "node_type must be Evidence" });
+        }
+        const index = state.memoryHits.findIndex((hit) => hit.label === "Evidence"
+          && hit.id === input.node_id
+          && (input.session_id === undefined || hit.sessionId === input.session_id));
+        if (index < 0) return json(route, 404, { code: "node_not_found", error: "Memory node not found" });
+        state.memoryHits.splice(index, 1);
+        return json(route, 200, { status: "healthy", deleted: 1 });
       }
 
       if (path === "/api/memory/query/chain" && method === "POST") {
@@ -1107,6 +1287,9 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
 
       const upload = /^\/api\/sessions\/([^/]+)\/workspace\/upload$/.exec(path);
       if (upload && method === "POST") {
+        if (state.uploadDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, state.uploadDelayMs));
+        }
         // The filenames live in the multipart framing; reading them back is what
         // lets the result carry the path the server says each file landed on.
         const raw = request.postDataBuffer()?.toString("latin1") ?? "";
@@ -1448,4 +1631,21 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
     },
     state,
   };
+}
+
+/**
+ * Presses one of the column's row controls, arriving on the row first.
+ *
+ * The column keeps a row's `+` and `⋯` out of sight until the pointer is on the
+ * row or the row holds focus (`opacity: 0` with `pointer-events: none`).
+ * Playwright hit-tests a click point before it moves the mouse, so a bare
+ * `.click()` is answered by whatever lies under the invisible control — a
+ * Session's clock, or the label the 新建项目 `+` belongs to — and retries until
+ * it times out. Pointing at the row is part of the gesture here rather than a
+ * workaround: it is what a reader does before pressing either control, and the
+ * row that reveals a control is the one that contains it.
+ */
+export async function revealAndClick(page: Page, control: Locator): Promise<void> {
+  await page.locator(".side-row, .side-label-row").filter({ has: control }).first().hover();
+  await control.click();
 }

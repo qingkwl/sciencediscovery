@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { appendFile, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CasStore, RefStore, VersionStore } from "@sciencediscovery/cas";
+import { CasStore, RefStore, VersionStore, type AgentStateRef } from "@sciencediscovery/cas";
 import { contextBlocks, eventKind, redact } from "./index.js";
 import { openSessionTrajectory, orderEvents, type RecordedEvent } from "./server.js";
 import { readAgentJournal, type JournalEvent } from "./journal.js";
@@ -360,6 +360,35 @@ for (const child of [false, true]) test(`legacy parallel ${child ? "child" : "ma
   } finally { refs.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
+test("an auto-approved sandbox network grant stays in the trajectory index and export", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "trajectory-auto-network-"));
+  try {
+    const event = {
+      agentId: "main",
+      authorizationId: "authorization-1",
+      executionId: "request-1",
+      hosts: ["pubmed.ncbi.nlm.nih.gov:443"],
+      purpose: "Retrieve requested PubMed records",
+      runId: "request-1",
+      runnerId: "local",
+      scope: "execution",
+      source: "always_allow",
+      type: "permission.auto_authorized",
+    };
+    const view = await openSessionTrajectory(directory, { sessionId: "s", agents: [{ id: "main:s", label: "Main" }], events: [
+      { id: "auto", agentId: "main:s", createdAt: "2026-11-29T10:00:00Z", runId: "request-1", event },
+    ] }, new AbortController().signal);
+    const entry = view.index.entries.find((candidate) => candidate.eventType === "permission.auto_authorized");
+    assert.ok(entry, "the grant is a first-class trajectory entry");
+    assert.match(JSON.stringify((await view.detail(entry.id))!.value), /pubmed\.ncbi\.nlm\.nih\.gov:443/);
+    const lines: unknown[] = [];
+    for await (const line of view.exportRecords()) lines.push(JSON.parse(line));
+    const serialized = JSON.stringify(lines);
+    assert.match(serialized, /permission\.auto_authorized/);
+    assert.match(serialized, /pubmed\.ncbi\.nlm\.nih\.gov:443/);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 test("MCP audit detail resolves owned payloads and redacts credentials", async () => {
   const directory = await mkdtemp(join(tmpdir(), "trajectory-mcp-"));
   try {
@@ -373,5 +402,62 @@ test("MCP audit detail resolves owned payloads and redacts credentials", async (
     assert.match(JSON.stringify(detail), /observed result/);
     assert.match(JSON.stringify(detail), /protein/);
     assert.doesNotMatch(JSON.stringify(detail), /private-token/);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("requests keep trajectory, turn and attempt order and expose their recorded input", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "trajectory-requests-"));
+  const store = new VersionStore(directory), agentId = "main:s";
+  try {
+    const modelInput = (turn: number, attempt: number) => ({
+      systemPrompt: "rules",
+      history: [{ role: "user", content: `q-${turn}-${attempt}` }],
+      tools: [{ name: "search" }],
+    });
+    const recordRequest = async (trajectoryId: string, turn: number, attempt: number) => {
+      const state = await store.putRecord("AgentStateSnapshot", { agentId, trajectoryId, turn, phase: "before" });
+      const modelContext = await store.putRecord("ModelContextSnapshot", {
+        boundary: "ProviderModelClient.invoke", input: modelInput(turn, attempt),
+      });
+      // Producers write `renderedContext`; an old record keeps `rendered`.
+      const trace = trajectoryId === "run-two"
+        ? { rendered: { compaction: { summarizedMessages: 3, prunedToolResults: 1, reason: "message-count" } } }
+        : { renderedContext: { compaction: { summarizedMessages: turn === 1 ? 2 : 0, prunedToolResults: 0, reason: "none" } } };
+      return store.putRecord("ContextAssemblyRecord", { turn, state, modelContext, trace });
+    };
+    const refs = await RefStore.open(store);
+    const trajectoryName = (trajectoryId: string) =>
+      `agents/${encodeURIComponent(agentId)}/trajectories/${encodeURIComponent(trajectoryId)}`;
+    const attemptName = (trajectoryId: string, turn: number) =>
+      `attempts/${encodeURIComponent(trajectoryId)}/${turn}`;
+    const first = await recordRequest("run-one", 0, 0);
+    const second = await recordRequest("run-one", 1, 0);
+    const retry = await recordRequest("run-one", 1, 1);
+    const later = await recordRequest("run-two", 0, 0);
+    // Trajectory publication order is the commit order, not the random id order.
+    await refs.commit(store, trajectoryName("run-one"), null, first);
+    await refs.commit(store, attemptName("run-one", 0), null, first);
+    await refs.commit(store, attemptName("run-one", 1), null, second);
+    await refs.commit(store, attemptName("run-one", 1), second as AgentStateRef, retry);
+    await refs.commit(store, trajectoryName("run-two"), null, later);
+    await refs.commit(store, attemptName("run-two", 0), null, later);
+    refs.close();
+
+    const view = await openSessionTrajectory(directory, { sessionId: "s", agents: [{ id: agentId, label: "Main" }], events: [] },
+      new AbortController().signal);
+    assert.deepEqual(view.requests.map((request) => [request.runId, request.turn]), [
+      ["run-one", 0], ["run-one", 1], ["run-one", 1], ["run-two", 0],
+    ]);
+    const recorded = await view.modelInput(view.requests[1]!.id);
+    assert.deepEqual(recorded?.input, modelInput(1, 0));
+    assert.deepEqual(recorded?.compaction, { summarizedMessages: 2, prunedToolResults: 0, reason: "none" });
+    assert.deepEqual(await view.modelInput(view.requests[2]!.id), {
+      input: modelInput(1, 1),
+      compaction: { summarizedMessages: 2, prunedToolResults: 0, reason: "none" },
+    });
+    assert.deepEqual((await view.modelInput(view.requests[3]!.id))?.compaction, {
+      summarizedMessages: 3, prunedToolResults: 1, reason: "message-count",
+    }, "the legacy rendered key is still read");
+    assert.equal(await view.modelInput("context:sha256:absent"), undefined);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
