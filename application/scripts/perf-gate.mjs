@@ -9,7 +9,10 @@
 //      fail a single run — the two-strike rule counts consecutive runs;
 //      see scripts/lib/perf-verdict.mjs for the escalation design)
 //   1  any hang (component over its hangMs budget, or a pair whose
-//      ready/healthy event never arrived — that IS the hang signal)
+//      ready/healthy event never arrived — that IS the hang signal), or any
+//      pair whose events arrived inverted by more than the jitter threshold
+//      (misordered: nothing stalled, but the row has no trustworthy number
+//      and a measurement that cannot be trusted is not a pass)
 //   2  usage error (no log file, unreadable, or no sessions found)
 //   3  sessions exist but NONE was judged (zero verdict rows) — the
 //      gate measured nothing and must not report green (F1: a log with
@@ -164,10 +167,11 @@ if (jsonOut) {
       continue;
     }
     const verdict =
-      j.summary.hang > 0 ? "HANG" : j.summary.regression > 0 ? "REGRESSION" : "ok";
+      j.summary.hang > 0 ? "HANG" : j.summary.misordered > 0 ? "MISORDERED" : j.summary.regression > 0 ? "REGRESSION" : "ok";
     const blockedNote = j.summary.blocked > 0 ? `, blocked ${j.summary.blocked}` : "";
     const skippedNote = j.summary.skipped > 0 ? `, skipped ${j.summary.skipped}` : "";
-    console.log(`  ${label}: ${verdict}  (ok ${j.summary.ok}, regression ${j.summary.regression}, hang ${j.summary.hang}${blockedNote}${skippedNote})`);
+    const misorderedNote = j.summary.misordered > 0 ? `, misordered ${j.summary.misordered}` : "";
+    console.log(`  ${label}: ${verdict}  (ok ${j.summary.ok}, regression ${j.summary.regression}, hang ${j.summary.hang}${misorderedNote}${blockedNote}${skippedNote})`);
     for (const r of j.rows) {
       const ms = r.durationMs === null ? "missing" : `${r.durationMs}ms`;
       const line = `      ${r.component.padEnd(22)} ${String(ms).padStart(10)}  (budget ${r.budget}ms)`;
@@ -175,6 +179,10 @@ if (jsonOut) {
       else if (r.verdict === "skipped") console.log(`  SKP ${line}  <- ${r.note}`);
       else if (r.verdict === "regression") console.log(`  REG ${line}`);
       else if (r.verdict === "blocked") console.log(`  BLK ${line}  <- blocked by ${r.blockedBy}`);
+      // MIS, not HANG: nothing stalled. The pair's two events arrived in an
+      // order the pair table says cannot happen, so there is no duration to
+      // judge — the reason names both events so the reader can go look.
+      else if (r.verdict === "misordered") console.log(`  MIS ${line}  <- ${r.missing ?? "pair inverted"}`);
       else console.log(`  HANG ${line}${r.missing ? `  <- ${r.missing}` : ""}`);
     }
     // The reconciliation, printed where a human reads the numbers: the
@@ -209,6 +217,13 @@ if (jsonOut) {
   }
   if (escalated === 1 && code === 0 && accountingCode === 0) {
     console.log("  (escalated: --fail-on-regression and regressions present)");
+  }
+  if (code === 1 && judged.some((j) => j.summary.hang === 0 && j.summary.misordered > 0)) {
+    // Spelled out because the exit code alone does not distinguish the two
+    // reds: a misordered run failed without anything stalling, and a reader
+    // who assumes "exit 1 = something hung" would go looking for the wrong
+    // thing.
+    console.log("  (red: a pair's events arrived inverted by more than the jitter threshold — no duration was judged)");
   }
 }
 

@@ -172,12 +172,12 @@ export function componentDurations(session) {
     );
     if (toIdx < 0) {
       // F13: the `to` event may legitimately PRECEDE its `from` when the
-      // two emitters run concurrently (shell-ui: AGENT-READY and
-      // loadUi-loadURL are fired by independent async paths, measured 2ms
-      // apart on the green CI run — either order is a healthy launch).
-      // A strict after-from search would call the pair missing and the
-      // gate would report HANG on a fine startup. Report the pair with
-      // outOfOrder so the verdict layer shows it as a note, not a hang.
+      // two emitters run concurrently (the original shell-ui pairing put
+      // AGENT-READY against loadUi-loadURL, fired by independent async
+      // paths, measured 2ms apart on the green CI run — either order is a
+      // healthy launch). A strict after-from search would call the pair
+      // missing and the gate would report HANG on a fine startup. Report the
+      // pair with outOfOrder so the verdict layer shows it as a note.
       const beforeIdx = session.findIndex(
         (e, i) => i < fromIdx && e.domain === pair.to[0] && e.event === pair.to[1],
       );
@@ -192,7 +192,25 @@ export function componentDurations(session) {
       out.push(missing(pair, "to"));
       continue;
     }
-    out.push({ component: pair.component, durationMs: duration(session, fromIdx, toIdx, pair) });
+    const durationMs = duration(session, fromIdx, toIdx, pair);
+    // File order is NOT clock order, so an inversion can hide behind an
+    // in-order findIndex: a bare line inherits the last seen timestamp
+    // (parsePerfLine), and the smoke collector concatenates api.log AFTER the
+    // shell.log delta — two ways the array can say "to came second" while the
+    // clocks the pair is measured with say otherwise. The SIGN of the duration
+    // is the only thing that knows which clock actually ran backwards, so a
+    // negative duration marks the pair inverted wherever its two lines sit.
+    //
+    // This is not a new rule — it is the same contradiction the beforeIdx
+    // branch above already reports, caught by a second route. Without it a
+    // pair inverted by 10 seconds flows into the verdict layer as a NEGATIVE
+    // duration wearing an ordinary ok row, which is the exact shape the
+    // verdict layer's threshold exists to refuse.
+    out.push(
+      durationMs < 0
+        ? { component: pair.component, durationMs, outOfOrder: true }
+        : { component: pair.component, durationMs },
+    );
   }
   return out;
 }
@@ -237,13 +255,31 @@ const PAIRS = [
   { component: "api-ready", from: ["stack", "api-spawn"], to: ["shell", "HEALTH-200"] },
   { component: "jw-ready", from: ["jw", "spawn-jw-app"], to: ["jw", "IS-UP"] },
   { component: "agent-ready", from: ["shell", "module-load"], to: ["shell", "AGENT-READY"] },
-  // shell-ui pairs AGENT-READY with loadUi-loadURL (not the legacy loadUi
-  // line): loadUi is Date.now()-appStartAt while the SD_PERF lines are
-  // relative to sdPerfT0 — two different origins, so their difference is
-  // biased by appStartAt-sdPerfT0 and can even go negative (F5).
-  // loadUi-loadURL is an SD_PERF line microseconds later sharing the
-  // same origin, so the subtraction is exact.
-  { component: "shell-ui", from: ["shell", "AGENT-READY"], to: ["shell", "loadUi-loadURL"] },
+  // ui-ready is the launch a user perceives: module-load -> the moment the
+  // loading page is gone and the first real screen is drawn. UI-PAINTED is
+  // reported by the renderer over the preload bridge — only the frontend can
+  // know it, because loadUi-loadURL is stamped BEFORE navigateUi and the SPA
+  // then fetches its bundle plus /api/models, /api/settings and /api/providers.
+  //
+  // agent-ready answers a different question — is the agent cluster reachable
+  // — from a poll (watchAgentReady) that runs in PARALLEL with loadUi and
+  // never waits for it. Sharing an endpoint made the launch metric count
+  // seconds the user had already spent looking at a working interface (a real
+  // log measured 4.7s cold / 5.2s warm of exactly that).
+  { component: "ui-ready", from: ["shell", "module-load"], to: ["shell", "UI-PAINTED"] },
+  // shell-ui is the interface's OWN render cost: loadUi-loadURL -> UI-PAINTED.
+  // Both are SD_PERF lines sharing sdPerfT0, so the subtraction is exact (the
+  // legacy `loadUi` line is Date.now()-appStartAt — a different origin, and
+  // never a pair half, F5).
+  //
+  // It used to pair AGENT-READY -> loadUi-loadURL, which made it measure the
+  // cluster poll rather than the interface and made it NEGATIVE on every
+  // machine where the UI loads before the cluster is reachable (a real log
+  // measured -10.5s cold / -10.8s warm). The verdict layer's out-of-order
+  // fallback then reported the absolute value as a green row, so the row was
+  // never actually judged. UI-PAINTED always follows loadUi-loadURL by
+  // construction, so this pair can no longer invert.
+  { component: "shell-ui", from: ["shell", "loadUi-loadURL"], to: ["shell", "UI-PAINTED"] },
   // Cross-domain: warmup runs in the renderer/api process; only the ISO
   // timestamps line it up with the shell's AGENT-READY.
   { component: "warmup-done", from: ["shell", "AGENT-READY"], to: ["warmup", "warmup-first-chat"] },
@@ -281,6 +317,16 @@ const PAIRS = [
 ];
 
 export const COMPONENT_NAMES = PAIRS.map((p) => p.component);
+
+/** The two events a component pairs, as one readable phrase.
+ *
+ * A verdict that says "this pair is inverted" is only actionable if it names
+ * which two events — the reader has to go look at those lines. Kept here so
+ * the message can never drift from the pair table it describes. */
+export function pairEventsOf(component) {
+  const pair = PAIRS.find((p) => p.component === component);
+  return pair ? `${pair.from[1]} → ${pair.to[1]}` : component;
+}
 
 /** The DISJOINT partition of the first-chat window.
  *

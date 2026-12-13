@@ -941,10 +941,39 @@ function judgeChat(run, budgetTable) {
  * 30000ms" reads like 8x of headroom when the regression line is 8638ms and
  * the row is at 43% of it. Both numbers are shown, labelled, so the slack the
  * row really has is visible.
+ *
+ * A budget line with NO baselineMs has no regression line to name — the pair
+ * was added after the log the baselines were measured on (ui-ready and the
+ * re-paired shell-ui are both in that position). `regressionLineMs` is then
+ * null, never NaN: `Math.round(undefined * 1.4)` is NaN, and a report printing
+ * "回归线 NaNms" is a number-shaped thing that means nothing. Same rule as F11
+ * for the installer row: a note must not claim a comparison the judgement never
+ * made, so the callers print the hang line alone.
  */
 function withLines(row, budget) {
-  const regressionLineMs = Math.round(budget.baselineMs * TOLERANCE_RATIO);
+  const regressionLineMs = typeof budget.baselineMs === "number"
+    ? Math.round(budget.baselineMs * TOLERANCE_RATIO)
+    : null;
   return { ...row, regressionLineMs, hangMs: budget.hangMs };
+}
+
+/**
+ * The lines a row was judged against, as one phrase.
+ *
+ * Names only the lines the judgement actually had. A row whose budget carries
+ * no baseline (ui-ready, the re-paired shell-ui) prints the hang line alone
+ * rather than "回归线 NaNms" or a regression line it never compared against —
+ * F11's rule, applied to the timing rows. A `misordered` row has no duration at
+ * all, so it prints the reason instead: the pair's two events do not describe
+ * one launch, and printing two budget lines under it would dress a
+ * contradiction up as a measurement.
+ */
+function linesNote(r) {
+  if (r.verdict === "misordered") return r.missing ?? "pair inverted — no duration to judge";
+  const hang = `挂死线 ${fmt(r.hangMs)}ms`;
+  return r.regressionLineMs === null || r.regressionLineMs === undefined
+    ? `${hang}（无本机基线，不判回归）`
+    : `回归线 ${fmt(r.regressionLineMs)}ms, ${hang}`;
 }
 
 function summarize(rows) {
@@ -953,7 +982,11 @@ function summarize(rows) {
       acc[r.verdict] = (acc[r.verdict] ?? 0) + 1;
       return acc;
     },
-    { ok: 0, regression: 0, hang: 0, blocked: 0, skipped: 0 },
+    // `misordered` is seeded so the field always exists on the summary: a
+    // reader (or the JSON consumer) must be able to see that the count was
+    // considered, and a key that only appears when it fires reads like an
+    // afterthought.
+    { ok: 0, regression: 0, hang: 0, blocked: 0, skipped: 0, misordered: 0 },
   );
 }
 
@@ -1038,10 +1071,10 @@ function renderText(data) {
     for (const r of s.rows) {
       const value = r.durationMs === null ? "—" : `${fmt(r.durationMs)}ms`;
       const line = r.verdict === "ok"
-        ? `ok            ${value.padStart(8)}   (回归线 ${fmt(r.regressionLineMs)}ms)`
+        ? `ok            ${value.padStart(8)}   (${linesNote(r)})`
         : r.verdict === "skipped" || r.verdict === "blocked"
         ? `${r.verdict.padEnd(13)} ${value.padStart(8)}  (${r.note ?? `blocked by ${r.blockedBy}`})`
-        : `${r.verdict.padEnd(13)} ${value.padStart(8)}  (回归线 ${fmt(r.regressionLineMs)}ms, 挂死线 ${fmt(r.hangMs)}ms)`;
+        : `${r.verdict.padEnd(13)} ${value.padStart(8)}  (${linesNote(r)})`;
       out.push(`      ${r.component.padEnd(20)} ${line}`);
     }
   }
@@ -1092,10 +1125,10 @@ function renderText(data) {
       out.push(`    judged:`);
       for (const r of c.rows) {
         const line = r.verdict === "ok"
-          ? `ok           ${fmt(r.durationMs)}ms   (回归线 ${fmt(r.regressionLineMs)}ms)`
+          ? `ok           ${fmt(r.durationMs)}ms   (${linesNote(r)})`
           : r.verdict === "not-measured"
           ? `not-measured — (this run emitted no pair)`
-          : `${r.verdict.padEnd(12)} ${fmt(r.durationMs)}ms  (回归线 ${fmt(r.regressionLineMs)}ms, 挂死线 ${fmt(r.hangMs)}ms)`;
+          : `${r.verdict.padEnd(12)} ${fmt(r.durationMs)}ms  (${linesNote(r)})`;
         out.push(`      ${r.component.padEnd(20)} ${line}`);
       }
     }
@@ -1154,8 +1187,13 @@ const CHAT_ONLY_COMPONENTS = [...API_DOMAIN_COMPONENTS, "first-chat-e2e"];
 // Ranking for "the worst thing these rows say". `not-applicable` and
 // `skipped` sit at the bottom: neither is a measurement, so neither may bury
 // a real verdict — but a card with ONLY those must not read green either.
+//
+// `misordered` ranks WITH hang, not below it: the row carries no trustworthy
+// number and the gate exits 1 on it (a measurement that cannot be trusted is
+// not a pass). It is a different failure from hang — nothing stalled — so the
+// LABEL says 口径错误, not 超时, but neither may be buried under an ok row.
 const SEVERITY = {
-  hang: 5, regression: 4, blocked: 3, "not-judged": 2, missing: 2,
+  hang: 5, misordered: 5, regression: 4, blocked: 3, "not-judged": 2, missing: 2,
   ok: 1, skipped: 0, "not-applicable": 0,
 };
 
@@ -1451,6 +1489,10 @@ const VERDICT_COLOR = {
   ok: "#22c55e",
   regression: "#f59e0b",
   hang: "#ef4444",
+  // Same red as hang: the gate exits 1 on both, so a card wearing amber for
+  // one and red for the other would tell a reader the two differ in severity
+  // when they do not. What differs is the WORD, not the colour.
+  misordered: "#ef4444",
   blocked: "#f59e0b",
   skipped: "#64748b",
   "not-judged": "#94a3b8",
@@ -1478,6 +1520,10 @@ const VERDICT_LABEL = {
   ok: "通过",
   regression: "回归预警",
   hang: "超时/超标",
+  // Not 超时: nothing stalled. The pair's two events arrived in an order the
+  // pair table says is impossible, so there is no number to judge — that is a
+  // different failure and the label has to say which.
+  misordered: "口径错误",
   blocked: "被上游阻塞",
   skipped: "跳过（合理）",
   "not-judged": "未判定",
@@ -1773,9 +1819,12 @@ function launchRows(data, kind) {
     unit: "ms",
     budget: r.budget,
     verdict: r.verdict,
-    note: r.verdict === "ok"
-      ? `回归线 ${fmt(r.regressionLineMs)}ms · 挂死线 ${fmt(r.hangMs)}ms`
-      : (r.note || `回归线 ${fmt(r.regressionLineMs)}ms · 挂死线 ${fmt(r.hangMs)}ms`),
+    // linesNote names only the lines the judgement had (no 回归线 on a row
+    // whose budget carries no baseline), and a misordered row prints its
+    // reason instead of two lines it was never measured against.
+    note: r.verdict === "ok" || r.verdict === "misordered"
+      ? linesNote(r)
+      : (r.note || linesNote(r)),
   }));
 }
 
@@ -1790,7 +1839,7 @@ function chatRows(data) {
     unit: "ms",
     budget: r.budget,
     verdict: r.verdict,
-    note: r.verdict === "ok" ? `回归线 ${fmt(r.regressionLineMs)}ms` : (r.note || `回归线 ${fmt(r.regressionLineMs)}ms`),
+    note: r.verdict === "ok" ? linesNote(r) : (r.note || linesNote(r)),
   }));
 }
 

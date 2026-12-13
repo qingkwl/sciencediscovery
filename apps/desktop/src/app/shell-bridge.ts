@@ -87,6 +87,12 @@ interface SdShellJiuwen {
     pick: () => Promise<{ path: string } | null>;
     open: (path: string) => Promise<{ ok: boolean; reason?: string; message?: string }>;
   };
+  /** [SD-PERF] One-way notice: the loading page is gone and the first real
+   *  screen is drawn. The shell owns the clock and shell.log; the renderer
+   *  only says it happened. Absent in a plain browser and in a shell whose
+   *  preload predates this field — the metric then reads as missing, never
+   *  as fast. */
+  reportUiPainted?: () => void;
 }
 
 export interface ProjectFolderBridge {
@@ -238,6 +244,30 @@ export function wizardIntroHandled(): boolean {
   if (typeof window === "undefined") return false;
   const shell = (window as typeof window & { sdShell?: SdShellJiuwen }).sdShell;
   return shell?.wizardIntroDone === true;
+}
+
+/**
+ * [SD-PERF] Tell the shell the loading page is gone and the first real screen
+ * is drawn — the moment a user would call "the app is open".
+ *
+ * Only the renderer can know it. `loadUi-loadURL` is stamped before the
+ * navigation starts, and `AGENT-READY` answers a different question (is the
+ * agent cluster reachable) from a poll that runs in parallel with the UI load.
+ * So neither existing event marks this boundary, which is why a launch measured
+ * to `AGENT-READY` counted seconds the user already spent looking at a working
+ * interface.
+ *
+ * One-way and best-effort, exactly like `reportLocale`: the shell owns the
+ * clock and shell.log, this only says it happened. No bridge (plain browser,
+ * or a shell whose preload predates the field) is a silent no-op — the metric
+ * then reads as missing, never as fast. Never throws: a perf notice must not
+ * be able to take the app down.
+ */
+export function reportUiPainted(): void {
+  if (typeof window === "undefined") return;
+  const report = (window as typeof window & { sdShell?: SdShellJiuwen }).sdShell?.reportUiPainted;
+  if (typeof report !== "function") return;
+  try { report(); } catch { /* perf mirror: nothing here may break the app */ }
 }
 
 const POLL_AFTER_MS = 5_000;

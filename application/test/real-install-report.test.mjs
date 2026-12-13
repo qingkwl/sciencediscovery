@@ -143,16 +143,24 @@ function chatLog({ firstByteMs = 3000, skillsImportMs = 1400, tailMs = 2000, inc
  * the contract, not an incidental detail.
  *
  * It must also carry the WHOLE chain, not just the four lines a glance
- * suggests: a launch is judged on ten components, and a component whose pair
- * is missing reads as `hang` (that is the point — a ready event that never
- * arrives IS the hang signal). A fixture with only unpack + AGENT-READY would
- * therefore report eight hangs on a perfectly healthy launch, and the test
- * would be asserting the fixture's gaps rather than the code.
+ * suggests: a launch is judged on eleven components, and a component whose
+ * pair is missing reads as `hang` (that is the point — a ready event that
+ * never arrives IS the hang signal). A fixture with only unpack + AGENT-READY
+ * would therefore report nine hangs on a perfectly healthy launch, and the
+ * test would be asserting the fixture's gaps rather than the code.
  *
  * Offsets are the elapsed values the shell writes (all measured from module
  * load), so component durations are differences of those offsets. The two
  * cross-domain pairs (api-ready, warmup-done) are wall-clock differences, so
  * their ISO timestamps are what encode the intended duration.
+ *
+ * UI-PAINTED closes BOTH interface rows: `ui-ready` is module-load ->
+ * UI-PAINTED (the launch a user perceives) and `shell-ui` is
+ * loadUi-loadURL -> UI-PAINTED (the interface's own render cost). The line is
+ * reported by the renderer over the preload bridge, so a fixture without it
+ * describes a launch whose interface never painted — the report then judges
+ * `ui-ready` as a hang and exits 1, which is the right verdict for that log
+ * and the wrong fixture for every test that expects a healthy launch.
  */
 function launchLog({
   unpackMs = null,
@@ -209,12 +217,27 @@ function launchLog({
   lines.push(`${at(apiSpawnAt)} [SD-PERF] stack api-spawn +60ms`);
   lines.push(`${at(apiSpawnAt + apiReadyMs)} [perf] HEALTH-200 elapsed=${apiSpawnAt + apiReadyMs}ms url=http://127.0.0.1:4410/api/health`);
 
-  // shell-ui pairs AGENT-READY -> loadUi-loadURL. The real log emits
-  // loadUi-loadURL ~2ms BEFORE AGENT-READY (concurrent emitters, F13); the
-  // fixture puts it after so the value is positive and the test reads as the
-  // duration it means.
+  // shell-ui is loadUi-loadURL -> UI-PAINTED (the interface's own render
+  // cost), and ui-ready is module-load -> UI-PAINTED (the launch a user
+  // perceives). It used to pair AGENT-READY -> loadUi-loadURL, which measured
+  // the cluster poll instead of the interface — and went NEGATIVE on every
+  // machine where the UI loads before the cluster is reachable, because
+  // main.ts runs loadUi and watchAgentReady in PARALLEL. That is why the
+  // fixture must not put loadUi-loadURL "after AGENT-READY so the value is
+  // positive" any more: with the current pairing, loadUi-loadURL -> UI-PAINTED
+  // is positive by construction, and the old ordering note would pin a
+  // reasoning that no longer applies.
+  //
+  // UI-PAINTED is NOT a measurement here either: the renderer-side
+  // instrumentation postdates every log these baselines came from. The value
+  // is chosen to sit `shellUiMs` after loadUi-loadURL and before the warmup
+  // line, so the fixture stays monotonic. `shellUiMs` keeps its name because
+  // it still means "the interface's render cost", which is what shell-ui
+  // measures — only the pair's two events changed.
+  const paintedAt = agentReadyMs + 2 + shellUiMs;
   lines.push(`${at(agentReadyMs)} [perf] loadUi elapsed=${agentReadyMs}ms`);
-  lines.push(`${at(agentReadyMs + 2)} [perf] loadUi-loadURL elapsed=${agentReadyMs + shellUiMs}ms ui=http://127.0.0.1:4310`);
+  lines.push(`${at(agentReadyMs + 2)} [perf] loadUi-loadURL elapsed=${agentReadyMs + 2}ms ui=http://127.0.0.1:4310`);
+  lines.push(`${at(paintedAt)} [perf] UI-PAINTED elapsed=${paintedAt}ms`);
   lines.push(`${at(agentReadyMs + 3)} [perf] AGENT-READY elapsed=${agentReadyMs}ms watchAttempts=10`);
   // warmup-done is cross-domain (shell AGENT-READY -> the renderer's warmup).
   lines.push(`${at(agentReadyMs + warmupMs)} [warmup] first-chat /api/mcp/sources/reload -> 200 elapsed=${warmupMs}ms`);

@@ -1775,6 +1775,30 @@ ipcMain.handle("sd-shell:report-locale", (_event, locale: unknown) => {
   return true;
 });
 
+// [SD-PERF] The renderer says "the loading page is gone, the first real
+// screen is drawn" — the moment a user would call "the app is open". This is
+// the only event that marks it: `loadUi-loadURL` is stamped BEFORE navigateUi
+// and therefore marks the moment the UI ADDRESS started loading, after which
+// the frontend still fetches its bundle plus /api/models, /api/settings and
+// /api/providers. `AGENT-READY` is the other end of the same launch but means
+// "the agent cluster is reachable" — a different question, answered by an
+// independent poll (watchAgentReady) that runs in parallel with loadUi.
+//
+// The pair is deliberately shell-domain and same-origin as module-load, so
+// `ui-ready` subtracts offsets exactly (no wall-clock crossing). Once per
+// launch: a window reload re-renders the SPA and the renderer reports again,
+// so only the FIRST report in this process is stamped — the second belongs to
+// a reload, and `real-install-report.mjs` already cuts reload tails at the
+// second `loadUi`. Reporting twice would put a second UI-PAINTED after the
+// first launch's pair and let the reader misread it.
+let uiPaintedReported = false;
+ipcMain.handle("sd-shell:ui-painted", () => {
+  if (uiPaintedReported) return true;
+  uiPaintedReported = true;
+  SD_PERF("UI-PAINTED");
+  return true;
+});
+
 // --- account session: OS-keychain-backed storage -----------------------------
 // The renderer's `localStorage` would hold the 30-day refresh token in clear
 // text, where any renderer script could read it. The session therefore lives in

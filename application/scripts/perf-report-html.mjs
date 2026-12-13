@@ -204,6 +204,10 @@ const VERDICT_COLOR = {
   ok: "#22c55e",
   regression: "#f59e0b",
   hang: "#ef4444",
+  // Same red as hang: perf-gate exits 1 on both, so a card must not wear
+  // amber for one and red for the other. The WORD differs (口径错误, not
+  // 超时) because the failure does — nothing stalled, the pair is unusable.
+  misordered: "#ef4444",
   blocked: "#f59e0b",
   skipped: "#64748b",
   "not-judged": "#94a3b8",
@@ -227,6 +231,9 @@ const VERDICT_LABEL = {
   ok: "通过",
   regression: "回归预警",
   hang: "超时/超标",
+  // Not 超时: nothing stalled. The pair's two events arrived in an order the
+  // pair table says cannot happen, so the row has no duration to judge.
+  misordered: "口径错误",
   blocked: "被上游阻塞",
   skipped: "跳过（合理）",
   "not-judged": "未判定",
@@ -280,8 +287,13 @@ const COMPONENT_GLOSS = {
   "evolve-ready": "Evolve 服务从 spawn 到健康",
   "api-ready": "技术栈 spawn API → 壳自己的 HEALTH-200 探针返回",
   "jw-ready": "JiuwenSwarm 从 spawn 到 IS-UP",
-  "agent-ready": "壳从加载模块到 AGENT-READY",
-  "shell-ui": "AGENT-READY → loadUi-loadURL（UI 开始加载）",
+  "agent-ready": "壳从加载模块到 AGENT-READY（集群可达）",
+  // ui-ready is the launch a USER perceives; agent-ready above is a different
+  // question (is the cluster reachable) answered by a poll that runs in
+  // PARALLEL with the UI load. The gloss says so, because a reader comparing
+  // the two rows otherwise assumes one contains the other.
+  "ui-ready": "★ 用户感知：壳从加载模块到加载页消失、第一个真界面出图",
+  "shell-ui": "界面自己的渲染耗时：loadUi-loadURL → 界面出图",
   "warmup-done": "AGENT-READY → 预热发起首个对话",
   "run-enqueue": "API 接受提问 → 入队完成",
   "run-schedule": "调度器接手 → 调度完成",
@@ -380,7 +392,9 @@ function rowHtml(r, unit = "ms") {
 const STAMP_DIR_RE = /^\d{8}-\d{6}$/;
 // the same ranking the ⑤ merge uses: only measured verdicts compete for
 // the worse one; skipped/not-judged are exemptions, never measurements.
-const TREND_SEVERITY = { hang: 5, regression: 4, blocked: 3, ok: 2, "not-judged": 1, skipped: 0 };
+// misordered ties with hang: the gate exits 1 on both, so a trend point must
+// not rank one above the other.
+const TREND_SEVERITY = { hang: 5, misordered: 5, regression: 4, blocked: 3, ok: 2, "not-judged": 1, skipped: 0 };
 
 function gateRowsFromDir(dir) {
   // one run dir -> { rows, machine } (rows: the flat gate rows of any
@@ -849,18 +863,29 @@ const hasRealHistory = historyRuns.length >= 1;
 // a dead smoke) or a corrupt gate output read as ALL-OK — the exact
 // false-green the file's own header promises never to produce.
 const groups = []; // { id, title, unit, rows, hint, judged, reason?, worst }
+// `overallMisordered` counts alongside hang because perf-gate exits 1 on both.
+// A banner that counted only hang would read 全部通过 over a run the gate
+// rejected — the report contradicting the exit code is the F1/F19 false-green
+// this whole banner exists to prevent.
 let overallHang = 0;
 let overallRegression = 0;
+let overallMisordered = 0;
 
 function worstRowVerdict(rows) {
-  // hang > regression > not-judged/blocked > skipped > ok — the card badge
-  // carries the worst thing its own rows say (F24: an exit-3 size doc with
-  // a not-judged piece must not wear a green 通过 badge; F27: a skipped row
-  // keeps the verdict layer's own 跳过（合理） label instead of collapsing
+  // hang/misordered > regression > not-judged/blocked > skipped > ok — the card
+  // badge carries the worst thing its own rows say (F24: an exit-3 size doc
+  // with a not-judged piece must not wear a green 通过 badge; F27: a skipped
+  // row keeps the verdict layer's own 跳过（合理） label instead of collapsing
   // into 未测量 — relayed, not laundered).
+  //
+  // misordered sits with hang because the gate exits 1 on both. It must NOT
+  // fall through to the 未判定 bucket: that bucket means "no verdict was
+  // reached", and this row did reach one — a red one. Burying it there would
+  // let a card whose pair is unusable wear a badge that reads as "not judged".
   const has = (v) => rows.some((r) => r.verdict === v);
   if (rows.length === 0) return "not-judged";
   if (has("hang")) return "hang";
+  if (has("misordered")) return "misordered";
   if (has("regression")) return "regression";
   if (has("not-judged") || has("blocked")) return "not-judged";
   if (has("skipped")) return "skipped";
@@ -885,6 +910,7 @@ function docWithRows(doc, id, title, unit, makeHint, metricId = null) {
   const rows = doc.rows || [];
   overallHang += rows.filter((r) => r.verdict === "hang").length;
   overallRegression += rows.filter((r) => r.verdict === "regression").length;
+  overallMisordered += rows.filter((r) => r.verdict === "misordered").length;
   groups.push({ id, title, unit, rows, judged: true, hint: makeHint() });
 }
 
@@ -939,12 +965,13 @@ for (const spec of SESSION_GROUPS) {
     const shellRows = (s.rows || []).filter((r) => !CHAT_ONLY_COMPONENTS.includes(r.component));
     const hang = shellRows.filter((r) => r.verdict === "hang").length;
     const reg = shellRows.filter((r) => r.verdict === "regression").length;
+    const mis = shellRows.filter((r) => r.verdict === "misordered").length;
     const ok = shellRows.filter((r) => r.verdict === "ok").length;
-    overallHang += hang; overallRegression += reg;
+    overallHang += hang; overallRegression += reg; overallMisordered += mis;
     groups.push({
       id: `session-${spec.kind}`, title: spec.title, unit: "ms",
       rows: shellRows, judged: true,
-      hint: s.note || `${ok} ok / ${reg} regression / ${hang} hang`,
+      hint: s.note || `${ok} ok / ${reg} regression / ${hang} hang${mis ? ` / ${mis} 口径错误` : ""}`,
     });
   } else if (sessionsPresent) {
     // The session view loaded, but this kind is not in it — measured less
@@ -992,7 +1019,9 @@ for (const spec of SESSION_GROUPS) {
   // yields to any real measurement. Only measured verdicts compete for
   // the worse one, so one real round keeps ⑤ judged while the other's
   // exemption rides in the note.
-  const VERDICT_SEVERITY = { hang: 5, regression: 4, blocked: 3, ok: 2, "not-judged": 1, skipped: 0 };
+  // misordered ties with hang for the same reason as TREND_SEVERITY: the gate
+  // exits 1 on both, so a merge must never rank one above the other.
+  const VERDICT_SEVERITY = { hang: 5, misordered: 5, regression: 4, blocked: 3, ok: 2, "not-judged": 1, skipped: 0 };
   // merge by component: keep ONE row per component, preferring the worse
   // verdict; a tie prefers the first session (⑤'s own definition); the
   // other round's verdict is appended to the note so it is never lost.
@@ -1029,7 +1058,8 @@ for (const spec of SESSION_GROUPS) {
   if (hasJudgedApi) {
     const hang = apiRows.filter((r) => r.verdict === "hang").length;
     const reg = apiRows.filter((r) => r.verdict === "regression").length;
-    overallHang += hang; overallRegression += reg;
+    const mis = apiRows.filter((r) => r.verdict === "misordered").length;
+    overallHang += hang; overallRegression += reg; overallMisordered += mis;
     groups.push({
       id: "first-chat", title: "⑤ 首对话", unit: "ms",
       rows: apiRows, judged: true,
@@ -1074,15 +1104,21 @@ const machine = sizeDoc?.machine || installDoc?.machine || sessionsDoc?.machine 
 const unmeasured = groups.filter((g) => !g.judged || g.rows.some((r) => r.verdict === "not-judged" || r.verdict === "blocked"));
 const overallHangAny = overallHang > 0;
 const overallRegAny = overallRegression > 0;
-const overallColor = overallHangAny ? "#ef4444" : overallRegAny ? "#f59e0b" : unmeasured.length > 0 ? "#94a3b8" : "#22c55e";
+// Red alongside hang, and ahead of the 未测完 branch: the gate exits 1 on a
+// misordered pair, so a banner that reached 未测完 or 全部通过 over it would
+// contradict the exit code the reader is about to trust.
+const overallMisorderedAny = overallMisordered > 0;
+const overallColor = overallHangAny || overallMisorderedAny ? "#ef4444" : overallRegAny ? "#f59e0b" : unmeasured.length > 0 ? "#94a3b8" : "#22c55e";
 const overallLabel = overallHangAny
   ? "存在超标（需修复）"
-  : overallRegAny
-    ? (unmeasured.length > 0 ? "存在回归预警 + 未测完" : "存在回归预警（两连击规则监控中）")
-    : unmeasured.length > 0
-      ? `未测完（${unmeasured.map((g) => g.title.split("（")[0]).join("、")}）`
-      : "六指标全部通过";
-const overallMeta = `hang ${overallHang} · regression ${overallRegression} · 未测量 ${unmeasured.length}/6`;
+  : overallMisorderedAny
+    ? "存在口径错误（需修复）"
+    : overallRegAny
+      ? (unmeasured.length > 0 ? "存在回归预警 + 未测完" : "存在回归预警（两连击规则监控中）")
+      : unmeasured.length > 0
+        ? `未测完（${unmeasured.map((g) => g.title.split("（")[0]).join("、")}）`
+        : "六指标全部通过";
+const overallMeta = `hang ${overallHang} · 口径错误 ${overallMisordered} · regression ${overallRegression} · 未测量 ${unmeasured.length}/6`;
 
 // card list -> sections (F21: a not-run card renders its REASON — the one
 // thing that keeps "未测量" from reading as green — instead of dropping it;

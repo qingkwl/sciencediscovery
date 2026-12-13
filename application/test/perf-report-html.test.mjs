@@ -375,11 +375,15 @@ test("F28: one hanging api row counts once — the meta reads hang 1, never hang
     const res = runReport(dir);
     assert.equal(res.status, 0);
     const html = readFileSync(join(dir, "perf_report.html"), "utf8");
-    // the meta line: `hang N · regression N · 未测量 N/6`
-    const m = html.match(/hang (\d+) · regression (\d+) · 未测量 (\d+)\/6/);
+    // the meta line: `hang N · 口径错误 N · regression N · 未测量 N/6`.
+    // 口径错误 sits between hang and regression because perf-gate exits 1 on
+    // it exactly as it does on hang — a banner that counted only hang would
+    // read 全部通过 over a run the gate rejected.
+    const m = html.match(/hang (\d+) · 口径错误 (\d+) · regression (\d+) · 未测量 (\d+)\/6/);
     assert.ok(m, "the meta line renders");
     assert.equal(m[1], "1", "F28: the single hanging api row counts ONCE (session-summary + ⑤-block used to double it)");
-    assert.equal(m[2], "0");
+    assert.equal(m[2], "0", "no inverted pair in this fixture");
+    assert.equal(m[3], "0");
     // the ⑤ card still owns the row's verdict
     const cards = html.split('<section class="card"').slice(1);
     const chatCard = cards.find((s) => s.includes("⑤ 首对话"));
@@ -515,9 +519,10 @@ test("F30: a warm-round api hang never vanishes — merged into ⑤ and counted 
     assert.equal(res.status, 0);
     const html = readFileSync(join(dir, "perf_report.html"), "utf8");
     // the measured hang is visible in the meta — counted ONCE
-    const m = html.match(/hang (\d+) · regression (\d+) · 未测量 (\d+)\/6/);
+    const m = html.match(/hang (\d+) · 口径错误 (\d+) · regression (\d+) · 未测量 (\d+)\/6/);
     assert.ok(m, "the meta line renders");
     assert.equal(m[1], "1", "F30: the warm round's hang must survive the merge (the one-session selection dropped it)");
+    assert.equal(m[2], "0", "no inverted pair in this fixture");
     assert.ok(!html.includes("六指标全部通过"), "a measured hang can never coexist with the green banner");
     // the ⑤ table shows the merged row ONCE with the worse verdict
     const cards = html.split('<section class="card"').slice(1);
@@ -593,9 +598,9 @@ test("maintainer-round: the warm round's no-chat skipped never buries the first 
     assert.ok(chatCard.includes("310"), "the first round's measured duration renders");
     assert.ok(chatCard.includes("first 轮判定（warm 轮 skipped）"), "the warm round's exemption is noted, not laundered into the verdict");
     // the banner does NOT name ⑤ as unmeasured — the real round judged it
-    const m = html.match(/hang (\d+) · regression (\d+) · 未测量 (\d+)\/6/);
+    const m = html.match(/hang (\d+) · 口径错误 (\d+) · regression (\d+) · 未测量 (\d+)\/6/);
     assert.ok(m, "the meta line renders");
-    assert.equal(m[3], "0", "⑤ is judged: the warm round's exemption cannot un-judge the first round's measurement");
+    assert.equal(m[4], "0", "⑤ is judged: the warm round's exemption cannot un-judge the first round's measurement");
     // the one shape that earns the green banner: ①②③④⑤⑥ all judged
     assert.ok(html.includes("六指标全部通过"), "a really-chatted round 1 keeps the all-green label earnable");
   } finally {
@@ -2468,7 +2473,12 @@ test("F62: the README's stated domain count matches the domains in the budget", 
   // regex over names like `api-ready` (a STACK component, not api-domain)
   // is how the first version of this test got the wrong answer.
   const DOMAINS = {
-    shell: ["shell-boot", "shell-ui", "warmup-done"],
+    // ui-ready and shell-ui are BOTH shell-domain and BOTH end on UI-PAINTED:
+    // ui-ready is the launch a user perceives (module-load -> UI-PAINTED) and
+    // shell-ui is the render cost inside that window (loadUi-loadURL ->
+    // UI-PAINTED). Listing ui-ready here matters because the budget carries a
+    // hangMs line for it, so an unlisted entry reads as an orphan.
+    shell: ["shell-boot", "ui-ready", "shell-ui", "warmup-done"],
     stack: ["unpack", "runner-ready", "memory-graph-ready", "evolve-ready", "api-ready"],
     jw: ["jw-ready", "agent-ready"],
     // first-chat-e2e is the end-to-end window the eight segments sit

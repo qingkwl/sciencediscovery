@@ -24,7 +24,7 @@ node scripts/perf-gate.mjs <log> --json
 node scripts/perf-gate.mjs <log> --fail-on-regression   # 发布跑或两连击时用
 node scripts/perf-gate.mjs <log> --hang-only             # CI 机器无本机基线时
 
-# 单测（46 项，fixture 钉死 2026-11-24 真机实数）
+# 单测（48 项，fixture 钉死 2026-11-24 真机实数）
 node --experimental-strip-types --no-warnings --test test/perf-budget.test.ts
 ```
 
@@ -38,10 +38,11 @@ shell.log ──parse-perf-timeline.mjs──▶ 事件流（按 module-load 切
         {component: durationMs}
               │
               ▼ perf-verdict.mjs + perf-budget.json
-        五态判定：ok / regression / hang / blocked（从属归因）/ skipped（合法禁用）
+        六态判定：ok / regression / hang / blocked（从属归因）/ skipped（合法禁用）
+                  / misordered（事件对顺序颠倒超阈值）
               │
               ▼ perf-gate.mjs（CLI）
-        报告 + 退出码（hang=1；regression 默认 warn=0，
+        报告 + 退出码（hang=1、misordered=1；regression 默认 warn=0，
         --fail-on-regression 或两连击时=1）
 ```
 
@@ -54,8 +55,9 @@ shell.log ──parse-perf-timeline.mjs──▶ 事件流（按 module-load 切
 | `hang` | 超 `hangMs`；**或事件对缺失**（ready/healthy 行从未出现） | **fail**（退出码 1，带缺失事件归因） |
 | `blocked` | 事件对缺失**仅因上游组件挂死**（如 jw 没起来 → AGENT-READY 不会发） | 归因到**根**（`BLK ... blocked by jw-ready`——报根因不报中间跳，F6），不重复计数 |
 | `skipped` | 组件被合法禁用——会话里有栈侧显式 `*-skipped` 打点（F7：`SCIENCE_AGENT_MEMORY_GRAPH_AVAILABLE=0` 等文档化配置） | 可见不判定（`SKP ... feature off`），不算 hang |
+| `misordered` | 事件对两半都在，但**顺序颠倒超过 `OUT_OF_ORDER_JITTER_MS`（1s）**——两个事件不可能同属这一行声称测量的那次启动 | **fail**（退出码 1），`durationMs` 报 `null` 不报数；1s 以内的颠倒仍算并发抖动，报 `ok` 带绝对值（F13） |
 
-**退出码**：0 过 / 1 有 hang / 2 用法错 / **3 会话存在但零判定行**（什么都没测到——reuse / wizard 路径目前不发 kind 标记，属覆盖缺口信号而非通过）。
+**退出码**：0 过 / 1 有 hang 或 misordered / 2 用法错 / **3 会话存在但零判定行**（什么都没测到——reuse / wizard 路径目前不发 kind 标记，属覆盖缺口信号而非通过）。
 
 规则细节：
 
@@ -66,10 +68,27 @@ shell.log ──parse-perf-timeline.mjs──▶ 事件流（按 module-load 切
   形态的 CI 版）。
 - **分档判定**：`first`（首启）与 `warm`（热启短路）用各自预算表；
   混档必误报。识别不了档位（reuse/wizard 路径无标记）报 note 拒猜。
-- **从属归因**：`BLOCKED_BY` 表实现（jw→agent-ready→shell-ui/warmup
+- **从属归因**：`BLOCKED_BY` 表实现（`jw-ready → agent-ready → warmup-done`
   传递闭包求根）——一次 jw 挂死只红一条，级联行标 blocked；
   `agent-ready` 的 180s 与运行时常量 `AGENT_READY_TIMEOUT_MS` 对齐
-  （单测从 `src/main.ts` 读源码钉死耦合）。
+  （单测从 `src/main.ts` 读源码钉死耦合）。**界面那两行不在这条链上**：
+  `main.ts` 把 `void loadUi(...)` 与 `watchAgentReady(...)` 并排调用，
+  jw 挂死不挡界面加载，所以 `ui-ready` / `shell-ui` 不会因集群卡住而变红；
+  两行都止于同一个 `UI-PAINTED`，故「界面从没出图」只红一条
+  （`ui-ready` 持根，`shell-ui` 报 blocked by `ui-ready`）。
+- **无基线的预算行**：打点晚于 2026-11-24 那份日志的组件
+  （`ui-ready`，以及重新配对后的 `shell-ui`）只有 `hangMs`、没有
+  `baselineMs`。这种行只判挂死层并在 note 里说明缺哪一层，**不报
+  绿色 `ok`**——`ok` 声称两层都过了，而它只过了一层。旧实现里
+  `Math.round(undefined * 1.4)` 是 `NaN`、`durationMs > NaN` 恒假，
+  于是无基线的行会穿着 `ok` 悄悄通过，正是这一层要拒绝的
+  「看着像测过、其实没意义」。
+- **顺序颠倒分两档**（F13）：两个并发发射器可能任意顺序落地
+  （实测相隔 2ms），所以 1s 以内的颠倒按抖动处理、报 `ok` 带绝对值；
+  超过 `OUT_OF_ORDER_JITTER_MS` 则判 `misordered`、不报数。旧实现对
+  任意幅度的颠倒都吸收成绿色 `ok`，一份真机日志里事件对颠倒了
+  10.5 秒，被印成「10.5s，ok」——一个读起来像「渲染慢但健康」、
+  实际从未被判定过的数。
 - **copy 路径豁免**（原 warm unpack 豁免推广）：unpack 对缺失时看
   **证据而非档位**——会话里有 `bootstrap short-circuit` 或
   `bootstrap in-place-fix-enter`（win32 in-place 分支在 unpack 之前
@@ -224,7 +243,7 @@ dataDir（重启后短路跳过解包）、有首次解包 1.0G、有人在 UI �
 的 hang 线一个都没动；#1770 finding 2 只动了 `first` 表的回归基线：`skills-import`
 改用冷启动 DMG 实测 1341ms，`agent-build` 相应提到 2000ms 以包住两段往返，
 `skills-list` 保留设计值 500ms，`warm` 表一个数都没动——CI 仍跑 `--hang-only`，
-语义不变，46 项预算测试仍全绿。
+语义不变，48 项预算测试仍全绿。
 
 
 **两种口径为什么必须都支持**：`event=sd-perf` 由 api 的可操作日志写出，
