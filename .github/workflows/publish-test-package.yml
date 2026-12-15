@@ -56,6 +56,14 @@ jobs:
           [[ "$(jq -r '.conclusion' <<<"${run_json}")" == "success" ]] || { echo "run did not succeed"; exit 1; }
           echo "head_sha=$(jq -r '.head_sha' <<<"${run_json}")" >> "${GITHUB_ENV}"
 
+      - name: Check out the repository
+        # gh run download must be run inside a repository checkout.
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows
+          sparse-checkout-cone-mode: false
+
       - name: Download the Windows artifact
         run: |
           set -euo pipefail
