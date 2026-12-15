@@ -1,0 +1,110 @@
+# Temporary helper for the in-app upgrade check. Lives on the test branch
+# release/hyperbot-0.4.4-test only; it is not part of the product.
+#
+# It publishes one Windows packaging artifact from an already finished Package
+# run as a GitHub release on THIS repository, without routing 500 MB through a
+# developer machine. Both inputs are required so a dispatch cannot accidentally
+# publish the wrong run or overwrite an unrelated tag.
+#
+# "replace-existing" deletes a release that already carries the tag first. The
+# tag is then re-created on the published commit, so the release always points
+# at the code that produced the artifact.
+
+name: Publish test package
+
+on:
+  workflow_dispatch:
+    inputs:
+      package-run-id:
+        description: "ID of the finished Package run whose Windows artifact should be published"
+        type: string
+        required: true
+      tag:
+        description: "Release tag to publish under (for example v0.4.4)"
+        type: string
+        required: true
+      replace-existing:
+        description: "Delete a release that already uses this tag before publishing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish the Windows package as a release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ inputs['package-run-id'] }}
+      TAG: ${{ inputs.tag }}
+      REPLACE: ${{ inputs['replace-existing'] }}
+    steps:
+      - name: Resolve the artifact and the commit it was built from
+        run: |
+          set -euo pipefail
+          test -n "${RUN_ID}" && test -n "${TAG}"
+          [[ "${RUN_ID}" =~ ^[0-9]+$ ]] || { echo "package-run-id must be numeric"; exit 1; }
+          [[ "${TAG}" =~ ^v[0-9]+(\.[0-9]+)+$ ]] || { echo "tag must look like v0.4.4"; exit 1; }
+          run_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}")"
+          echo "run status: $(jq -r '.status + " / " + (.conclusion // "-")' <<<"${run_json}")"
+          [[ "$(jq -r '.status' <<<"${run_json}")" == "completed" ]] || { echo "run is not finished"; exit 1; }
+          [[ "$(jq -r '.conclusion' <<<"${run_json}")" == "success" ]] || { echo "run did not succeed"; exit 1; }
+          echo "head_sha=$(jq -r '.head_sha' <<<"${run_json}")" >> "${GITHUB_ENV}"
+
+      - name: Download the Windows artifact
+        run: |
+          set -euo pipefail
+          name="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
+            --jq '[.artifacts[] | select(.name | startswith("package-windows-hyperbot-x64-")) | .name] | unique | length as $n | if $n == 1 then .[0] else error("expected exactly one Windows Hyperbot artifact, found \($n)") end')"
+          echo "artifact: ${name}"
+          gh run download "${RUN_ID}" --name "${name}" --dir release-files
+          echo "--- files ---"
+          ls -la release-files
+
+      - name: Check the update feed points at this repository
+        run: |
+          set -euo pipefail
+          test -f release-files/latest.yml
+          echo "--- latest.yml ---"
+          cat release-files/latest.yml
+          version="$(sed -n 's/^version: *//p' release-files/latest.yml | head -1)"
+          echo "manifest version: ${version}"
+          [[ "v${version}" == "${TAG}" ]] || { echo "latest.yml version does not match the tag"; exit 1; }
+          setup="$(ls release-files/*.exe | head -1)"
+          test -f "${setup}"
+          test -f "${setup}.blockmap"
+
+      - name: Remove an existing release with the same tag
+        if: ${{ inputs['replace-existing'] }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" --json tagName,name,isLatest >/dev/null 2>&1; then
+            echo "deleting existing release: $(gh release view "${TAG}" --json name --jq .name)"
+            gh release delete "${TAG}" --yes
+          fi
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            echo "deleting existing tag ${TAG}"
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}"
+          fi
+
+      - name: Publish the release
+        run: |
+          set -euo pipefail
+          target="${{ github.sha }}"
+          # Tag the commit the artifact was built from, not this workflow's commit.
+          target="${head_sha}"
+          echo "tag ${TAG} -> ${target}"
+          gh release create "${TAG}" \
+            --target "${target}" \
+            --title "ScienceDiscovery ${TAG#v} (Windows x64) — Hyperbot update test build" \
+            --notes "Temporary build for verifying the in-app upgrade from a JiuwenSwarm installation to a Hyperbot installation. Built from commit ${target} on branch release/hyperbot-0.4.4-test. Not an official release." \
+            --latest \
+            release-files/*
+          echo "--- published ---"
+          gh release view "${TAG}" --json tagName,name,isLatest,targetCommitish,assets \
+            --jq '"\(.tagName) | \(.name) | latest=\(.isLatest) | target=\(.targetCommitish)", (.assets[] | "  \(.name)\t\(.size)")'
