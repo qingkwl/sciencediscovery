@@ -44,7 +44,7 @@
 //   GAP (an exemption is not a measurement — it must not read as a dip
 //   to zero).
 //
-// OUTPUT: <dir>/perf_report.html (plus --out <path> override). Self-contained:
+// OUTPUT: <dir>/win安装包性能报告.html (plus --out <path> override). Self-contained:
 // inline CSS only, no network, no JS dependencies. The verdict color
 // semantics are fixed project-wide:
 //   ok          green    #22c55e
@@ -74,6 +74,10 @@ import {
 // single window row, never a sum of its nested segments — a renderer that
 // restates that in its own words is how the two drift apart.
 import { glossaryHtml, cardDerivationHtml } from "./lib/perf-metric-glossary.mjs";
+// [SD-PERF] G7: the "起止打点" column is generated from the SAME pair table the
+// gates judge against, so a report row can never name an event pair the parser
+// does not actually pair. Derived / non-pair rows carry overrides below.
+import { pairEventsOf } from "./lib/parse-perf-timeline.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -427,21 +431,79 @@ function newTagOf(component) {
     : "";
 }
 
+// [SD-PERF] G7: the 「起止打点」 column (真实事件口径 `xxx -> xxx`) and the
+// 「备注（计算方式）」 column (how the number is derived). The event pair comes
+// from the pair table via pairEventsOf() so the report can never name a pair
+// the parser does not judge; derived / non-pair rows carry explicit overrides
+// below. Values are plain strings (escaped at render), never HTML.
+const ROW_SPAN_OVERRIDES = {
+  // size: no time span, a byte read — say exactly that rather than a fake arrow.
+  "installer": "statSync(installer).size → MB（非时间量，无打点）",
+  "backend": "version.json piecesMB.backend → MB（非时间量）",
+  "envs-template": "version.json piecesMB[\"envs-template\"] → MB（非时间量）",
+  "python": "version.json piecesMB.python → MB（非时间量）",
+  "micromamba": "version.json piecesMB.micromamba → MB（非时间量）",
+  "hyperbot": "version.json piecesMB.hyperbot → MB（非时间量）",
+  // install: the span each platform's installer actually timed.
+  "install-nsis": "Start-Process setup.exe /S → 进程退出（脚本停表，无日志打点）",
+  "install-wizard": "目录页点「下一步」(sd-install-wizard-tick) → 完成页出现 (SdFinishPageShown)",
+  "install-dit": "ditto 开始 → ditto 退出（脚本墙钟，无日志打点）",
+  "install-extract": "extract-enter → extract-done（脚本墙钟，无日志打点）",
+  "install-dit-unknown": "ditto 开始 → ditto 退出（脚本墙钟，无日志打点）",
+  // uninstall: three scans, no duration — verdict only.
+  "processes": "卸载完成后扫描进程表（非时间量，取判定）",
+  "ports": "卸载完成后扫描监听端口（非时间量，取判定）",
+  "data-footprint": "卸载完成后扫描残留条目（非时间量，取判定）",
+  // ⑤b derived rows: the later chat's own window.
+  "first-chat-app": "run-enqueue-enter → first-chat-run-end-mark（整窗）− [model-sse-summary] 模型段",
+  "later-chat-e2e": "第 2 条消息 run-enqueue-enter → first-chat-run-end-mark",
+  "later-chat-app": "第 2 条消息 run-enqueue-enter → first-chat-run-end-mark（整窗）− [model-sse-summary] 模型段",
+};
+const ROW_HOW_OVERRIDES = {
+  "installer": "大指标 = setup.exe 文件字节直接读取，不是小指标相加；小指标是 version.json 体积分项（压缩后 vs 解压后口径不同），用于定位体积来源。",
+  "backend": "分项直接读 version.json piecesMB，不相加。",
+  "envs-template": "分项直接读 version.json piecesMB，不相加。",
+  "python": "分项直接读 version.json piecesMB，不相加。",
+  "micromamba": "分项直接读 version.json piecesMB，不相加。",
+  "hyperbot": "Hyperbot 内嵌 runtime 分项（已含在 backend 内），直接读；阶段 1 仅观测，阶段 2 定线后纳入回归判定。",
+  "install-nsis": "大指标 = NSIS /S 静默安装进程墙钟（脚本停表），不是小指标相加；Hyperbot 包走这条（默认后端）。",
+  "install-wizard": "向导分支：读安装器自己掐的「目录页下一步 → 完成页」两跳（installer.nsh SdFinishPageShown 写 wizard duration）。",
+  "install-dit": "macOS：ditto 把 .app 拷入临时目标目录的墙钟。",
+  "install-extract": "Linux：`extract --to` 解包临时目录的墙钟。",
+  "processes": "独立判定：卸载后仍指向安装位置或数据目录的进程数，命中即 hang（非数值相加）。",
+  "ports": "独立判定：卸载后仍由本应用进程持有的监听套接字数，命中即 hang。",
+  "data-footprint": "独立判定：安装位置或数据目录剩余条目数，非空即 hang。",
+  "first-chat-e2e": "大指标 = 首对话整窗（run-enqueue-enter → first-chat-run-end-mark 的墙钟跨度），不是各段直接相加；嵌套项不参与求和（分区对账见下方表格）。",
+  "first-chat-app": "软件自身耗时 = 整窗 first-chat-e2e − 落在窗内的模型段（[model-sse-summary]）的差值。",
+  "later-chat-e2e": "整窗 = 第 2 条消息 run-enqueue-enter → first-chat-run-end-mark 的墙钟跨度（含模型往返；多条取最差）。",
+  "later-chat-app": "软件自身耗时 = 整窗 later-chat-e2e − 模型段（[model-sse-summary]）的差值（多条取最差）。",
+};
+function rowSpanHow(r) {
+  const comp = r.component;
+  const span = ROW_SPAN_OVERRIDES[comp] ?? (COMPONENT_GLOSS[comp] ? pairEventsOf(comp) : "—");
+  // The "how" column combines the hand-written derivation (when there is one)
+  // with the row's own gate note (when the gate wrote one) — the note is the
+  // gate's fact, the override is the renderer's explanation; both are shown.
+  const how = [ROW_HOW_OVERRIDES[comp], r.note || r.missing || (r.blockedBy ? `blocked by ${r.blockedBy}` : "")].filter(Boolean).join(" · ");
+  return { span, how: how || "—" };
+}
+
 function rowHtml(r, unit = "ms") {
   const val = unit === "MB" ? fmtMB(r.durationMs) : fmtMs(r.durationMs);
-  const note = r.note || r.missing || (r.blockedBy ? `blocked by ${r.blockedBy}` : "");
   // The gloss travels with the row. A reader looking at "agent-build 2.6s"
   // should not have to scroll to a separate table to learn what it brackets,
   // and a collapsed card at the bottom of the page is not a place anyone
   // looks while reading a number. The component name's own markup is left
   // exactly as it was — existing row-shape assertions match `<td>name</td>`.
   const gloss = COMPONENT_GLOSS[r.component];
+  const { span, how } = rowSpanHow(r);
   return `<tr>
   <td>${newTagOf(r.component)}${esc(r.component)}${gloss ? `<div class="row-gloss">${esc(gloss)}</div>` : ""}</td>
   <td>${val}</td>
   <td>${esc(r.budget ?? "—")}</td>
   <td>${verdictBadge(r.verdict)}</td>
-  <td class="note">${esc(note)}</td>
+  <td class="span-cell"><code>${esc(span)}</code></td>
+  <td class="note">${esc(how)}</td>
 </tr>`;
 }
 
@@ -1581,7 +1643,7 @@ function cardSection(c) {
   // so its derivation line follows the span the row actually carries.
   const derivationSpan = c.id === "install" ? installDoc?.rows?.[0]?.span : undefined;
   const derive = cardDerivationHtml(esc, c.id, derivationSpan);
-  const tableHead = `<thead><tr><th>组件</th><th>测量值</th><th>预算</th><th>判定</th><th>备注</th></tr></thead>`;
+  const tableHead = `<thead><tr><th>组件</th><th>测量值</th><th>预算</th><th>判定</th><th>起止打点</th><th>备注（计算方式）</th></tr></thead>`;
   // [SD-PERF-③④] The launch cards lead with the ONE span the owner times and
   // fold the components under it.
   //
@@ -2441,6 +2503,14 @@ const html = `<!DOCTYPE html>
   .pf-list .tick-lbl { color: #64748b; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
   .pf-list .pf { font-weight: 600; }
   .section-title { font-size: 15px; font-weight: 600; margin: 28px 0 10px; color: #0f172a; }
+  /* [SD-PERF] G7: two-block structure — the numbered title carries the owner's
+     wording, the kicker keeps the long-standing section names as anchors. */
+  .section-sub { font-weight: 400; font-size: 11.5px; color: #64748b; }
+  .section-kicker { font-size: 12px; color: #64748b; margin: -4px 0 10px; }
+  /* [SD-PERF] G7: the 起止打点 cell — real event names in monospace; wraps
+     rather than forcing the table wider than the card. */
+  td.span-cell { font-size: 12px; color: #334155; word-break: break-word; }
+  td.span-cell code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; background: #f1f5f9; padding: 1px 4px; border-radius: 3px; }
   .smoke-info { font-size: 12px; color: #64748b; margin: 8px 0 16px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
   footer { margin-top: 28px; color: #94a3b8; font-size: 11px; text-align: center; }
 </style>
@@ -2460,10 +2530,12 @@ ${firstChatModelNote ? `  <p class="model-note">⑤ 首对话本次使用 <b>${e
 
   ${glossaryHtml(esc)}
 
-  <div class="section-title">历史趋势曲线</div>
+  <div class="section-title">一、大指标曲线图 <span class="section-sub">（点击卡片展开 / 收起该指标下的小指标曲线）</span></div>
+  <div class="section-kicker">大指标曲线 · 历史趋势曲线（每个数据点 = 一次 run；虚线 = 预算 / 基线）</div>
   ${trendSectionHtml()}
 
-  <div class="section-title">六指标卡片</div>
+  <div class="section-title">二、当前测试表格 <span class="section-sub">（先大指标，再小指标；大指标行在前，小指标缩进跟随；“起止打点”为真实日志事件口径，“备注”说明怎么算出来）</span></div>
+  <div class="section-kicker">当前测试 · 六指标卡片</div>
   <div class="grid">
 ${cardsHtml}
   </div>
@@ -2523,7 +2595,7 @@ ${ciOverview}
 `;
 
 // --- write ---------------------------------------------------------------------------
-outPath = outPath || join(jsonDir, "perf_report.html");
+outPath = outPath || join(jsonDir, "win安装包性能报告.html");
 try {
   writeFileSync(outPath, html);
 } catch (e) {

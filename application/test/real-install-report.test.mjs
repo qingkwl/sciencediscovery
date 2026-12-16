@@ -822,7 +822,7 @@ test("--no-html writes no file, not even a snapshot", (t) => {
     "--no-html must leave the history chain untouched");
 });
 
-test("the default output is real_report.html, the automation's is perf_report.html", (t) => {
+test("the default output is real_report.html, the automation's is win安装包性能报告.html", (t) => {
   const hist = mkdtempSync(join(tmpdir(), "sd-real-hist-"));
   t.after(() => rmSync(hist, { recursive: true, force: true }));
   const f = fixture({ api: chatLog(), shell: launchLog() });

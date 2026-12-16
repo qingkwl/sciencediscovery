@@ -13,7 +13,7 @@
 bash scripts/perf-local-metrics.sh --dmg <path-to-DMG>
 #   DMG 缺省依次找 application/release/*-mac*.dmg、$SD_PERF_DMG_DIR
 #   --skip-smoke        只跑安装时长+包大小+报告（快速模式）
-#   输出 release/perf-local/<时间戳>/（D3 JSON + 各门禁日志 + perf_report.html）
+#   输出 release/perf-local/<时间戳>/（D3 JSON + 各门禁日志 + win安装包性能报告.html）
 #   冒烟需 App 未在运行（Electron 单实例锁）；单门禁失败不中断链
 
 # 判定一份 shell.log（出包冒烟后跑；退出码 0=过 / 1=挂死 / 2=用法错 / 3=零判定行）
@@ -333,7 +333,7 @@ dataDir（重启后短路跳过解包）、有首次解包 1.0G、有人在 UI �
 
 - **已就绪**（本 PR）：机制件 + CLI + 单测，纯函数零行为变化。
 - **本地一键**（本 PR）：`perf-local-metrics.sh` 把 CI 跑的门禁链原样搬到
-  本地（对现成 DMG，无需先构建），产 `perf_report.html` 单文件离线报告
+  本地（对现成 DMG，无需先构建），产 `win安装包性能报告.html` 单文件离线报告
   （六指标卡片 + 证据日志）；真机全链验证过（本分支自出包，arm64 DMG，
   六指标六项全部实测）；且首跑即在残留检查中抓到真实孤儿进程（app 侧
   退出清理缺口，单独跟踪）。**macOS 侧已真机跑通全链；Windows 侧是结构

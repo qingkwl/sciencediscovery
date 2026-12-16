@@ -82,7 +82,7 @@ test("F19: a skip-smoke-shaped dir (size+install only) reads 未测完, never �
     writeFileSync(join(dir, "install.json"), JSON.stringify(INSTALL_OK));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(html.includes("未测完"), "the headline must name the unmeasured groups");
     assert.ok(!html.includes("六指标全部通过"), "half the metrics were never measured — ALL-OK is the false-green F19 pins");
     assert.ok(html.includes("未测量 4/6"), "the meta line counts the unmeasured groups");
@@ -96,7 +96,7 @@ test("F19: an empty directory reports 未测量 6/6 and still renders all six ca
   try {
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(!html.includes("六指标全部通过"));
     assert.ok(html.includes("未测量 6/6"));
     for (const t of ["① 安装包大小", "② 安装时长", "③ 首次初始化", "④ 热启动", "⑤ 首对话", "⑥ 卸载残留"]) {
@@ -113,7 +113,7 @@ test("F19: a corrupt gate JSON surfaces its parse error as the group's reason, n
     writeFileSync(join(dir, "size.json"), "{ not valid json");
     const res = runReport(dir);
     assert.equal(res.status, 0);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(!html.includes("六指标全部通过"));
     assert.ok(html.includes("解析失败"), "the corrupt file's reason must be visible");
   } finally {
@@ -136,7 +136,7 @@ test("F24: a size doc carrying a not-judged row (exit 3) does not wear a green b
     writeFileSync(join(dir, "size.json"), JSON.stringify(exit3));
     const res = runReport(dir);
     assert.equal(res.status, 0);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const sizeCard = html.split('<section class="card"').slice(1).find((s) => s.includes("① 安装包大小"));
     assert.ok(sizeCard, "the size card renders");
     // the CARD badge lives in the header — a row's own ok badge (installer
@@ -183,7 +183,7 @@ test("F24: a single-session sessions.json still renders the ④ card as not-run 
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     // cards[0] is everything before the first card (doctype+css) and carries
     // later cards' text only via the page title — skip it explicitly
     const cards = html.split('<section class="card"').slice(1);
@@ -199,11 +199,12 @@ test("F24: a single-session sessions.json still renders the ④ card as not-run 
   }
 });
 
-test("the default output is perf_report.html, not report.html", () => {
+test("the default output is win安装包性能报告.html, not report.html", () => {
   // The two reports live in different directories today, but they must not
   // share a FILENAME: a reader handed "report.html" cannot tell which of the
   // two they are looking at, and a script that copies one into the other's
-  // directory silently replaces it. ① = automation (perf_report.html),
+  // directory silently replaces it. ① = automation (win安装包性能报告.html,
+  // G7 rename 2026-12-16 — the Chinese name the owner asked for),
   // ② = real machine (real_report.html).
   const dir = tmp();
   try {
@@ -211,7 +212,7 @@ test("the default output is perf_report.html, not report.html", () => {
     const res = runReport(dir);
     assert.equal(res.status, 0, res.stderr);
     const names = readdirSync(dir).filter((f) => f.endsWith(".html"));
-    assert.deepEqual(names, ["perf_report.html"], `default output must be perf_report.html, saw ${names.join(", ")}`);
+    assert.deepEqual(names, ["win安装包性能报告.html"], `default output must be win安装包性能报告.html, saw ${names.join(", ")}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -274,7 +275,7 @@ test("the full six-metric shape (all files present, no hang/regression) is the O
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(html.includes("六指标全部通过"), "all six groups judged with real api rows — the one shape that earns the label");
     assert.ok(html.includes("未测量 0/6"));
   } finally {
@@ -317,7 +318,7 @@ test("F27: an all-skipped ⑤ (no-chat smoke shape) reads 未测完, never 六�
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(!html.includes("六指标全部通过"), "F27: ⑤ was exempted, not measured — ALL-OK is the false green");
     assert.ok(html.includes("未测完"), "the banner must name ⑤ as unmeasured");
     assert.ok(html.includes("未测量 1/6"), "the meta counts the exempted ⑤");
@@ -342,7 +343,7 @@ test("F27: the all-skipped ⑤ card badge reads 跳过（合理）, not 未测�
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const cards = html.split('<section class="card"').slice(1);
     const chatCard = cards.find((s) => s.includes("⑤ 首对话"));
     assert.ok(chatCard, "the ⑤ card renders");
@@ -374,7 +375,7 @@ test("F28: one hanging api row counts once — the meta reads hang 1, never hang
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     // the meta line: `hang N · 口径错误 N · regression N · 未测量 N/6`.
     // 口径错误 sits between hang and regression because perf-gate exits 1 on
     // it exactly as it does on hang — a banner that counted only hang would
@@ -419,7 +420,7 @@ test("F29: the two-round smoke renders each ⑤ component ONCE — never duplica
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const cards = html.split('<section class="card"').slice(1);
     const chatCard = cards.find((s) => s.includes("⑤ 首对话"));
     assert.ok(chatCard, "the ⑤ card renders");
@@ -481,7 +482,7 @@ test("F31: all six files present but one not-judged size row reads 未测完, ne
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(!html.includes("六指标全部通过"), "F31: a judged group carrying an unmeasured row must not earn the green banner");
     assert.ok(html.includes("未测完"), "the banner names the partially-unmeasured group");
     assert.ok(html.includes("未测量 1/6"), "the meta counts the group with row-level gaps");
@@ -517,7 +518,7 @@ test("F30: a warm-round api hang never vanishes — merged into ⑤ and counted 
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     // the measured hang is visible in the meta — counted ONCE
     const m = html.match(/hang (\d+) · 口径错误 (\d+) · regression (\d+) · 未测量 (\d+)\/6/);
     assert.ok(m, "the meta line renders");
@@ -584,7 +585,7 @@ test("maintainer-round: the warm round's no-chat skipped never buries the first 
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     // ⑤ is JUDGED: the first round's real ok survives the merge
     const cards = html.split('<section class="card"').slice(1);
     const chatCard = cards.find((s) => s.includes("⑤ 首对话"));
@@ -632,7 +633,7 @@ test("trend: two sibling stamp dirs render sparkline curves for every measured r
     writeFileSync(join(dir, "install.json"), JSON.stringify(INSTALL_OK));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(html.includes("历史趋势曲线"), "the trend section renders");
     const sparkCount = (html.match(/<svg class="spark"/g) || []).length;
     assert.ok(sparkCount >= 1, "at least one sparkline renders (install row)");
@@ -668,10 +669,10 @@ test("trend: a single measured run draws its point, and calls it a measurement n
     writeFileSync(join(dir, "size.json"), JSON.stringify(SIZE_OK));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    // The renderer writes perf_report.html on this branch, not report.html:
-    // both reports land in the same snapshot directory, and two files sharing
-    // a name would make "report 1" and "report 2" indistinguishable.
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    // The renderer writes win安装包性能报告.html on this branch, not
+    // report.html: both reports land in the same snapshot directory, and two
+    // files sharing a name would make "report 1" and "report 2" indistinguishable.
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     // the point is drawn, with its budget line - the reason to draw at all
     const sparks = html.match(/<svg class="spark"/g) || [];
     assert.ok(sparks.length >= 1, `a lone measured point still renders (found ${sparks.length})`);
@@ -704,7 +705,7 @@ test("trend: trend.json (CI chain) is authoritative when present — sibling sta
     writeFileSync(join(dir, "install.json"), JSON.stringify(INSTALL_OK));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     // the trend label chain shows the DATE the trend.json run was measured
     // (generatedAt), NOT the run id and NOT the sibling stamp — a GitHub run
     // id is an opaque number on an axis. The run id survives as the hover
@@ -748,7 +749,7 @@ test("trend: one axis never mixes the ISO/UTC chain clock with a local stamp clo
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trendHeader = html.split("历史趋势曲线")[1].split("CI 体系总览")[0];
 
     // The history point is on the chain clock (UTC as written).
@@ -794,7 +795,7 @@ test("trend: an ISO axis never borrows the local stamp when the current run has 
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trendHeader = html.split("历史趋势曲线")[1].split("CI 体系总览")[0];
 
     assert.ok(trendHeader.includes("11-30 02:00"), "the chain point is on the ISO clock");
@@ -839,7 +840,7 @@ test("trend: a chain entry with no timestamp is not labelled with its run id", (
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trendHeader = html.split("历史趋势曲线")[1].split("CI 体系总览")[0];
 
     assert.ok(trendHeader.includes("11-29 01:00"), "the dated entry keeps its date");
@@ -886,7 +887,7 @@ test("trend: skipped rows leave gaps — an exemption is never a curve point", (
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trend = html.split("历史趋势曲线")[1].split("CI 体系总览")[0];
     const firstCard = trend.split(`<details class="card trend"`).find((s) => s.includes("③ 首次初始化"));
     assert.ok(firstCard, "the ③ trend card renders");
@@ -928,7 +929,7 @@ test("F36: a trend.json whose last entry IS the current run renders one current 
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trend = html.split("历史趋势曲线")[1].split("CI 体系总览")[0];
     // F36's own invariant: the current run is never drawn twice. Per-chart
     // counting: every rendered curve carries exactly the TWO run points
@@ -969,7 +970,7 @@ test("F37: the size card's delta wears MB, never ms", () => {
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trend = html.split("历史趋势曲线")[1].split("CI 体系总览")[0];
     assert.ok(trend.includes("+40MB"), "F37: the delta wears the row's own unit");
     assert.ok(!trend.includes("+40ms"), "F37: a 40 MB growth must never read as a time");
@@ -988,13 +989,13 @@ test("F38: a malformed trend.json degrades to no-history, never takes the report
     writeFileSync(join(dir, "install.json"), JSON.stringify(INSTALL_OK));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(html.includes("② 安装时长"), "the current run's cards still render");
     // same one level deeper: rows is an object inside a well-shaped gate
     writeFileSync(join(dir, "trend.json"), JSON.stringify({ history: [{ runId: 1, gates: [{ rows: {} }] }] }));
     const res2 = runReport(dir);
     assert.equal(res2.status, 0, `stderr: ${res2.stderr}`);
-    const html2 = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html2 = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(html2.includes("② 安装时长"), "the nested malformed shape also survives");
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1024,7 +1025,7 @@ test("F42: a shrinking size keeps its minus sign and rounds — never a positive
     writeFileSync(join(dir, "install.json"), JSON.stringify(INSTALL_OK));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trend = html.split("历史趋势曲线")[1].split("CI 体系总览")[0];
     assert.ok(trend.includes("-45.8MB"), "F42: the MB shrink wears its minus and rounds to one decimal");
     assert.ok(!trend.includes("+45.8MB"), "F42: a shrink never reads as growth");
@@ -1062,7 +1063,7 @@ test("trend UI: cards fold (details/summary), rows expand big charts, the toggle
     writeFileSync(join(dir, "sessions.json"), sess(6500, 3000));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trend = html.split("历史趋势曲线")[1].split("CI 体系总览")[0];
     // every trend card is a <details> (foldable) and defaults OPEN
     const cards = trend.match(/<details class="card trend"/g) || [];
@@ -1092,7 +1093,7 @@ test("trend UI: cards fold (details/summary), rows expand big charts, the toggle
       try {
         writeFileSync(join(soloDir, "install.json"), JSON.stringify(INSTALL_OK));
         const r = runReport(soloDir);
-        const h = readFileSync(join(soloDir, "perf_report.html"), "utf8");
+        const h = readFileSync(join(soloDir, "win安装包性能报告.html"), "utf8");
         return { status: r.status, html: h };
       } finally {
         rmSync(soloDir, { recursive: true, force: true });
@@ -1141,7 +1142,7 @@ test("trend UI: F49 — a measured chat anywhere in history keeps the ⑤ exempt
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trend = html.split("历史趋势曲线")[1].split("CI 体系总览")[0];
     // the ⑤ card renders — with the MEASURED curve, never the exemption
     // banner: "any api row exists" is true for every chain that ever
@@ -1195,7 +1196,7 @@ test("trend ⑤: skipped api rows render with reasons; model-call rows carry the
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trend = html.split("历史趋势曲线")[1].split("CI 体系总览")[0];
     const chatCard = (trend.split(`<details class="card trend"`).find((s) => s.includes("⑤ 首对话")) || "");
     assert.ok(chatCard, "the ⑤ card renders");
@@ -1247,7 +1248,7 @@ test("trend ⑤: skipped api rows render with reasons; model-call rows carry the
       }));
       const r2 = runReport(dir2);
       assert.equal(r2.status, 0, `stderr: ${r2.stderr}`);
-      const h2 = readFileSync(join(dir2, "perf_report.html"), "utf8");
+      const h2 = readFileSync(join(dir2, "win安装包性能报告.html"), "utf8");
       const t2 = h2.split("历史趋势曲线")[1].split("CI 体系总览")[0];
       const chat2 = (t2.split(`<details class="card trend"`).find((s) => s.includes("⑤ 首对话")) || "");
       assert.ok(chat2, "the ⑤ card renders for measured runs");
@@ -1307,7 +1308,7 @@ test("trend UI: F44 — big-chart y-axis ticks never print float residue", () =>
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trend = html.split("历史趋势曲线")[1].split("CI 体系总览")[0];
     // every big chart's tick texts: no long float trails anywhere
     const bigcharts = trend.match(/<svg class="bigchart"[\s\S]*?<\/svg>/g) || [];
@@ -1367,7 +1368,7 @@ test("trend machine split: a mixed mac/win chain curves only the current machine
     // default (auto): the win run drops out of the curve chain
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trend = html.split("历史趋势曲线")[1].split("CI 体系总览")[0];
     assert.ok(trend.includes("已过滤 1 个其他机器的 run"), "the filtered count is printed, never silent");
     assert.ok(trend.includes("mac-book"), "the current machine is named");
@@ -1380,7 +1381,7 @@ test("trend machine split: a mixed mac/win chain curves only the current machine
     // --machine-filter=off: the full mixed chain renders (labels present)
     const res2 = runReport(dir, ["--machine-filter", "off"]);
     assert.equal(res2.status, 0, `stderr: ${res2.stderr}`);
-    const html2 = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html2 = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trend2 = html2.split("历史趋势曲线")[1].split("CI 体系总览")[0];
     assert.ok(trend2.includes("20261202-100000"), "off mode: the win run's label is back in the chain");
     assert.ok(!trend2.includes("已过滤"), "off mode: no filter note");
@@ -2409,7 +2410,7 @@ test("R-C16: an install card with zero rows is a gap — the report still render
     const res = runReport(dir);
     assert.equal(res.status, 0, `R-C16: a zero-row install card must not crash the report\nstderr: ${res.stderr}`);
     assert.ok(!/TypeError/.test(res.stderr), "no unguarded c.rows[0] dereference reached");
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(html.includes("历史趋势曲线"), "the trend section still renders for the measured siblings");
     // the zero-row run is a GAP on the ② curve: the two measured siblings
     // keep their points, nothing is invented for the run that measured none
@@ -2444,7 +2445,7 @@ test("R-C16: the install metric-curve label falls back when the card has no rows
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     // the label must not read "undefined（总时长）" — that is what the
     // unguarded template literal printed once the series guard let it through
     assert.ok(!/undefined（总时长）/.test(html), "the label never interpolates an undefined component");
@@ -2483,13 +2484,13 @@ test("F59: --machine-filter=off (the form the report prints) executes, not just 
     const eq = runReport(dir, ["--machine-filter=off"]);
     assert.equal(eq.status, 0, `F59: the report's own hint form must run\nstderr: ${eq.stderr}`);
     assert.ok(!/unknown flag/.test(eq.stderr), "F59: no unknown-flag rejection for the documented form");
-    const htmlEq = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const htmlEq = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
 
     // …and it must behave like the two-token form, not merely not-crash:
     // both render the full mixed chain, so the other machine's run charts
     const two = runReport(dir, ["--machine-filter", "off"]);
     assert.equal(two.status, 0, `stderr: ${two.stderr}`);
-    const htmlTwo = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const htmlTwo = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trendOf = (h) => h.split("历史趋势曲线")[1].split("CI 体系总览")[0];
     assert.ok(trendOf(htmlEq).includes("9.0s"), "the =off form charts the other machine's run too (same as two-token)");
     assert.equal(
@@ -2509,7 +2510,7 @@ test("F59: --machine-filter=off (the form the report prints) executes, not just 
     // hardcoded flag spelling.
     const autoRun = runReport(dir); // default auto → hints may be printed
     assert.equal(autoRun.status, 0);
-    const autoHtml = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const autoHtml = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const printed = new Set((autoHtml.match(/--machine-filter=[a-z]+/g) || []));
     assert.ok(printed.size > 0, "the report does print the =form hint (this test would be vacuous otherwise)");
     for (const flag of printed) {
@@ -2543,14 +2544,14 @@ test("F60: the delta percent is signed in BOTH directions, matching the value be
     // growth 12s -> 15s: both the value and the percent carry "+"
     writeFileSync(join(dir, "install.json"), install(15000));
     assert.equal(runReport(dir).status, 0);
-    let html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    let html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(/delta-up">\+3\.0s（\+25%）/.test(html), "F60: growth prints +3.0s（+25%）");
     assert.ok(!/（25%）/.test(html), "F60: no unsigned percent survives in a growth");
 
     // shrink 12s -> 9s: both carry "-"
     writeFileSync(join(dir, "install.json"), install(9000));
     assert.equal(runReport(dir).status, 0);
-    html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(/delta-down">-3\.0s（-25%）/.test(html), "F60: shrink prints -3.0s（-25%）");
     assert.ok(!/（25%）/.test(html), "F60: no unsigned percent survives in a shrink");
 
@@ -2682,7 +2683,7 @@ test("F63: every chart is either named or explicitly decorative, never both", ()
     }
     writeFileSync(join(dir, "install.json"), JSON.stringify(INSTALL_OK));
     assert.equal(runReport(dir).status, 0);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
 
     // every bigchart: role="img" AND an aria-label with real content
     const bigs = html.match(/<svg class="bigchart"[^>]*>/g) || [];
@@ -2725,7 +2726,7 @@ test("F64: the row expander is focusable, labelled as a button, and answers the 
     writeFileSync(join(parent, "20261201-110000", "sessions.json"), sess(6000, 2800));
     writeFileSync(join(dir, "sessions.json"), sess(6500, 3000));
     assert.equal(runReport(dir).status, 0);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
 
     // F67: the expandable rows must stay ROWS. `role="button"` on a <tr> is
     // not a permitted role (ARIA in HTML allows row/heading/cell/gridcell/
@@ -2801,7 +2802,7 @@ test("F65: a single-row card curves its series once, in the always-visible slot"
     }
     writeFileSync(join(dir, "install.json"), JSON.stringify(INSTALL_OK));
     assert.equal(runReport(dir).status, 0);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const card = html.split(`<details class="card trend"`).find((s) => s.slice(0, 300).includes("② 安装时长"));
     assert.ok(card, "the ② trend card renders");
     const bigs = (card.match(/<svg class="bigchart"/g) || []).length;
@@ -2845,7 +2846,7 @@ test("F65: a multi-row launch card KEEPS its metric curve — the span is a diff
     writeFileSync(join(parent, "20261201-110000", "sessions.json"), sess(6000));
     writeFileSync(join(dir, "sessions.json"), sess(6500));
     assert.equal(runReport(dir).status, 0);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const card = html.split(`<details class="card trend"`).find((s) => s.slice(0, 300).includes("③ 首次初始化"));
     assert.ok(card, "the ③ trend card renders");
     assert.ok(card.includes("指标曲线 ·"), "F65: the launch card keeps its span curve — it is not a duplicate of any row");
@@ -2873,7 +2874,7 @@ test("F66: with more than six runs the x labels get room to rotate", () => {
       }));
     }
     assert.equal(runReport(current).status, 0);
-    const html = readFileSync(join(current, "perf_report.html"), "utf8");
+    const html = readFileSync(join(current, "win安装包性能报告.html"), "utf8");
 
     const rotated = html.match(/transform="rotate\(-40 ([\d.]+) ([\d.]+)\)"/g) || [];
     assert.ok(rotated.length >= 7, "past six runs the labels rotate");
@@ -2994,7 +2995,7 @@ test("⑤ renders the end-to-end window row and the reconciliation residual", ()
     writeFileSync(join(dir, "sessions.json"), JSON.stringify(SESSIONS_E2E));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(html.includes("first-chat-e2e"), "the window must be a visible row, not a hidden artifact");
     // The reconciliation reads as an equality with a zero residual — that is
     // the literal claim "the end-to-end time and the parts add up".
@@ -3032,7 +3033,7 @@ test("⑤ names the model kind beside its number: a mock run is labelled mock in
     writeFileSync(join(dir, "sessions.json"), JSON.stringify(SESSIONS_E2E));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     // The banner: read first, so the kind is there before any card is opened.
     assert.match(html, /⑤ 首对话本次使用 <b>mock 模型（打桩，非真实模型）（sd-mock，模型段 1\.0s）<\/b>/,
       "the banner says which model answered ⑤");
@@ -3061,7 +3062,7 @@ test("⑤ names the model kind beside its number: a real-model run is labelled �
     writeFileSync(join(dir, "sessions.json"), JSON.stringify(real));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.match(html, /⑤ 首对话本次使用 <b>真实模型（DeepSeek-V4-Pro，模型段 1\.0s）<\/b>/,
       "the banner names the real model");
     assert.match(html, /<span class="model-kind kind-real">真实模型<\/span>/,
@@ -3095,7 +3096,7 @@ test("⑤'s metric curve shows the app's own time, never a sum of nested segment
     writeFileSync(join(dir, "sessions.json"), JSON.stringify(SESSIONS_E2E));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     // The label names the quantity the curve plots. The owner's definition of
     // ⑤ is the software's OWN time (the window minus the model segment), so
     // that is what the curve must be labeled with — a label still reading
@@ -3128,7 +3129,7 @@ test("an incomplete ledger makes no reconciliation claim", () => {
     writeFileSync(join(dir, "sessions.json"), JSON.stringify(broken));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(!/各部分之和/.test(html), "no equality is printed when the ledger is incomplete");
     assert.ok(html.includes("first-chat-run-end-mark"), "the missing event is named instead");
   } finally {
@@ -3167,7 +3168,7 @@ test("first-chat-e2e belongs to ⑤, never to the launch cards", () => {
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const cards = html.split("六指标卡片")[1].split("CI 体系总览")[0];
     const cardOf = (t) => (cards.split(`<section class="card">`).find((s) => s.includes(t)) || "");
     assert.ok(cardOf("⑤ 首对话").includes("first-chat-e2e"), "⑤ carries the end-to-end window");
@@ -3202,7 +3203,7 @@ test("a budget far from the data stops setting the y scale, and says so", () => 
     writeFileSync(join(dir, "sessions.json"), doc(2100));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trend = html.split("历史趋势曲线")[1].split("六指标卡片")[0];
     assert.ok(trend.includes("超出本图范围"), "the off-scale budget is stated, never silently missing");
     // the axis follows the data (~2s), not the off-scale budget line (180s)
@@ -3235,7 +3236,7 @@ test("W9③: the 合计 budget line comes from the table, so it cannot move with
     writeFileSync(join(dir, "sessions.json"), doc("regression"));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trend = html.split("历史趋势曲线")[1].split("六指标卡片")[0];
     // The 合计 dashed line: api-ready 3920 + shell-boot 8638 = 12558ms,
     // identical in both runs. Under the old mixed sum the two runs differed
@@ -3279,7 +3280,7 @@ test("SD-PERF-③: the ③ trend curve is wizard-ui-ready alone — never a sum 
     writeFileSync(join(dir, "sessions.json"), doc);
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trend = html.split("历史趋势曲线")[1].split("六指标卡片")[0];
     const card = trend.split(`<details class="card trend"`).find((s) => s.slice(0, 300).includes("③ 首次初始化"));
     assert.ok(card, "the ③ trend card renders");
@@ -3330,13 +3331,13 @@ test("③ two rounds: a hang in the OTHER round keeps the banner red and is coun
     writeFileSync(join(dir, "sessions.json"), doc);
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = stripTags(readFileSync(join(dir, "perf_report.html"), "utf8"));
+    const html = stripTags(readFileSync(join(dir, "win安装包性能报告.html"), "utf8"));
     assert.ok(!html.includes("六指标全部通过"), "a hang in the other round must not read as all-green");
     assert.match(html, /hang 1\b/, "the other round's hang is counted in the banner");
     // Scoped to the ③ card (split on its <section>, not on a phrase: the
     // glossary at the top of the page mentions every title first) and matched
     // as the rendered row (component + value together), not a bare number.
-    const card = readFileSync(join(dir, "perf_report.html"), "utf8")
+    const card = readFileSync(join(dir, "win安装包性能报告.html"), "utf8")
       .split('<section class="card"').find((s) => s.slice(0, 200).includes("③ 首次初始化"));
     assert.ok(card, "the ③ card renders");
     const cardText = stripTags(card);
@@ -3371,7 +3372,7 @@ test("③ two rounds: a wizard round whose own wizard-ui-ready hung is a hang, n
     writeFileSync(join(dir, "sessions.json"), doc);
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = stripTags(readFileSync(join(dir, "perf_report.html"), "utf8"));
+    const html = stripTags(readFileSync(join(dir, "win安装包性能报告.html"), "utf8"));
     assert.ok(!html.includes("本次启动没有走首次向导"), "a hung wizard-ui-ready IS the wizard round — it must not be reported as a launch that skipped the wizard");
     assert.match(html, /hang 1\b/, "the wizard round's own hang is counted");
     assert.ok(!html.includes("六指标全部通过"), "and the banner stays red");
@@ -3392,7 +3393,7 @@ test("③ two rounds: a healthy other round adds no failure note and no red", ()
     writeFileSync(join(dir, "sessions.json"), doc);
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = stripTags(readFileSync(join(dir, "perf_report.html"), "utf8"));
+    const html = stripTags(readFileSync(join(dir, "win安装包性能报告.html"), "utf8"));
     assert.ok(!html.includes("另一轮启动"), "a healthy other round needs no failure note");
     assert.match(html, /hang 0\b/, "nothing is counted as hung");
   } finally {
@@ -3419,7 +3420,7 @@ test("⑥ has a trend card too: six metrics means six cards", () => {
     writeFileSync(join(dir, "install.json"), JSON.stringify({ ...INSTALL_OK, machine: "ci" }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const trend = html.split("历史趋势曲线")[1].split("六指标卡片")[0];
     assert.ok(trend.includes("⑥ 卸载残留"), "⑥ keeps a card in the trend section");
     assert.ok(trend.includes("pf-strip"), "and shows its sweep result, not a fabricated curve");
@@ -3455,7 +3456,7 @@ test("⑤'s curve draws no point for a run with no window row (never a segment a
 
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
 
     // Isolate the ⑤ card's METRIC CURVE — the first svg after the label —
     // and stop at its closing tag. Slicing further would run into the card's
@@ -3528,7 +3529,7 @@ test("platform-suffixed docs render their measured cards, not 未运行", () => 
     writeFileSync(join(dir, "perf-6-uninstall-residue-linux.json"), JSON.stringify(LINUX_UNINSTALL));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     // The measured numbers must reach the page; a name that failed to load
     // would leave these cards empty while still exiting 0.
     // Durations >= 1000ms render as seconds (fmtMs), so pin the rendered form.
@@ -3551,7 +3552,7 @@ test("a mixed dir renders each metric once — the suffixed name wins", () => {
     writeFileSync(join(dir, "size.json"), JSON.stringify(legacy));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(html.includes("512.4"), "the suffixed doc must be the one rendered");
     assert.ok(!html.includes("999.9"), "the legacy doc must not be rendered alongside it");
   } finally {
@@ -3573,7 +3574,7 @@ test("the residue scan-targets file feeds the smoke hand-off line", () => {
     );
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     // The scope a clean residue verdict covers must be visible on the page.
     assert.ok(html.includes("payload-cache"), "the scanned data dir must be shown");
     assert.ok(html.includes("sd-linux-perf-abc"), "the scanned extract dir must be shown");
@@ -3589,7 +3590,7 @@ test("a legacy-only dir renders exactly as before — desktop platforms unchange
     writeFileSync(join(dir, "install.json"), JSON.stringify(INSTALL_OK));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(html.includes("554.2"), "the legacy size doc must still render");
     assert.ok(html.includes("52.0s"), "the legacy install doc must still render");
   } finally {
@@ -3604,7 +3605,7 @@ test("no doc under either name renders 未测完, never a green headline", () =>
     // still read as unmeasured rather than passing.
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(html.includes("未测完"), "an empty dir must name the unmeasured groups");
     assert.ok(!html.includes("六指标全部通过"), "an empty dir must never claim a pass");
   } finally {
@@ -3625,7 +3626,7 @@ test("⑤ explains the big metric is a span, not a sum of the rows", () => {
     writeFileSync(join(dir, "sessions.json"), JSON.stringify(SESSIONS_E2E));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     // The two endpoints are named, so the number can be read back to the log.
     assert.ok(html.includes("run-enqueue-enter"), "the window's start event is named");
     assert.ok(html.includes("first-chat-run-end-mark"), "the window's end event is named");
@@ -3648,7 +3649,7 @@ test("⑤ names which segments are nested and must not be added", () => {
     writeFileSync(join(dir, "sessions.json"), JSON.stringify(SESSIONS_E2E));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     // The fixture nests skills-list inside agent-build; the report must say
     // which outer segment contains it rather than leaving the row unexplained.
     assert.ok(html.includes("⊂ agent-build"), "the containing segment is named");
@@ -3687,7 +3688,7 @@ test("an incomplete ledger renders no accounting block at all", () => {
     writeFileSync(join(dir, "sessions.json"), JSON.stringify(broken));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(!html.includes("不相交分区"), "no partition claim without a window");
     assert.ok(!html.includes("多算"), "no double-count arithmetic without a window");
     assert.ok(!/各部分之和/.test(html), "no equality is printed when the ledger is incomplete");
@@ -3704,7 +3705,7 @@ test("the glossary explains every component the report can show", () => {
     writeFileSync(join(dir, "perf-1-installer-size-linux.json"), JSON.stringify(SIZE_OK));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.ok(html.includes("指标释义"), "the glossary section renders");
     // A component name in a card must have a definition beside it — a row
     // whose meaning is only guessable from its identifier is not explained.
@@ -3738,7 +3739,7 @@ test("every component row carries its own gloss, so the answer is where the numb
     writeFileSync(join(dir, "perf-1-installer-size-linux.json"), JSON.stringify(SIZE_OK));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
 
     // The first pass put the glossary in a collapsed card at the bottom of the
     // page. A reader looking at "agent-build 2.6s" never finds it there, and a
@@ -3821,7 +3822,7 @@ test("W13: a mac/win-shaped report glosses the six components that had none", ()
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
 
     // Every component that has a row must carry a gloss under its own name.
     // A bare row is the exact shape W13 left behind: a number whose meaning
@@ -3856,7 +3857,7 @@ test("W13: no gloss states an implementation detail that another platform contra
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const glosses = [...html.matchAll(/<div class="row-gloss">([^<]*)<\/div>/g)].map((m) => m[1]);
     assert.ok(glosses.length > 0, "the fixture renders glossed rows");
 
@@ -4145,7 +4146,7 @@ test("② timer label reads the span first, so a pre-stamp wizard row and a sile
       }));
       const res = runReport(d);
       assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-      return readFileSync(join(d, "perf_report.html"), "utf8");
+      return readFileSync(join(d, "win安装包性能报告.html"), "utf8");
     } finally {
       rmSync(d, { recursive: true, force: true });
     }
@@ -4216,7 +4217,7 @@ test("[SD-PERF-⑤b] a measured later chat renders its own ⑤b card: big number
     writeFileSync(join(dir, "sessions.json"), JSON.stringify(SESSIONS_LATER));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const card = laterCards(html)[0];
     assert.ok(card, "the ⑤b card renders");
     // The big number is the SOFTWARE's own time (worst of the two chats), not
@@ -4249,7 +4250,7 @@ test("[SD-PERF-⑤b] a real-model later chat is labelled 真实模型 and carrie
     writeFileSync(join(dir, "sessions.json"), JSON.stringify(doc));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const card = laterCards(html)[0];
     assert.match(card, /<span class="model-kind kind-real">真实模型<\/span>/, "real model -> 真实模型 tag");
     assert.ok(!/mock 几乎不花时间/.test(card), "no mock caveat on a real-model run");
@@ -4288,7 +4289,7 @@ test("[SD-PERF-⑤b] a not-applicable ⑤b (one message sent) reads 不适用 on
     writeFileSync(join(dir, "sessions.json"), JSON.stringify(doc));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const card = laterCards(html)[0];
     assert.ok(card, "the ⑤b card still renders (never dropped)");
     assert.match(card, /<header><span class="title">⑤b 后续对话<\/span>[^<]*<span[^>]*>不适用<\/span>/,
@@ -4313,7 +4314,7 @@ test("[SD-PERF-⑤b] a product with no later-chat rows at all (pre-⑤b smoke) s
     writeFileSync(join(dir, "sessions.json"), JSON.stringify(SESSIONS_E2E));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const card = laterCards(html)[0];
     assert.ok(card, "the ⑤b card renders even with no rows");
     assert.match(card, /不适用/, "it reads 不适用");
@@ -4334,7 +4335,7 @@ test("[SD-PERF-⑤b] ⑤b's trend curve is later-chat-app alone, model-labelled,
     writeFileSync(join(dir, "sessions.json"), JSON.stringify(SESSIONS_LATER));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.match(html, /指标曲线 · 软件自身耗时（后续对话 · 已去除模型 · mock 模型（打桩））/,
       "⑤b's curve label names the later chat and the mock");
     // ⑤'s curve stays ⑤'s: the app's own time of the FIRST chat, labelled so.
@@ -4369,7 +4370,7 @@ test("G7: size doc agentBackend + smoke hand-off fixture surface in the page hea
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const h1 = /<h1>([\s\S]*?)<\/h1>/.exec(html)?.[1] ?? "";
     assert.match(h1, /<span class="be-badge">后端 hyperbot · fixture stub<\/span>/,
       "the H1 badge names backend + fixture");
@@ -4394,7 +4395,7 @@ test("G7: without a recorded agentBackend the report infers it from the rows (hy
       }));
       const res = runReport(dir);
       assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-      const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+      const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
       assert.match(html, /<h1>[\s\S]*?<span class="be-badge">后端 hyperbot<\/span>/,
         "a hyperbot row infers backend hyperbot and the H1 badge says so");
       assert.ok(!html.includes("fixture"), "no smoke hand-off means no fixture claim");
@@ -4412,7 +4413,7 @@ test("G7: without a recorded agentBackend the report infers it from the rows (hy
       }));
       const res = runReport(dir);
       assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-      const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+      const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
       assert.match(html, /<h1>[\s\S]*?<span class="be-badge">后端 jiuwenswarm<\/span>/,
         "a jw-ready row infers backend jiuwenswarm");
     } finally {
@@ -4425,7 +4426,7 @@ test("G7: without a recorded agentBackend the report infers it from the rows (hy
     try {
       const res = runReport(dir);
       assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-      const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+      const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
       assert.match(html, /<h1>[\s\S]*?<span class="be-badge">后端 未知<\/span>/,
         "an empty artifact records no backend — 未知, never a guess");
     } finally {
@@ -4445,7 +4446,7 @@ test("G7: the scan-targets hand-off is a fallback source when the size doc has n
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     assert.match(html, /<h1>[\s\S]*?<span class="be-badge">后端 hyperbot · fixture bundled-runtime<\/span>/);
     assert.match(html, /本次测量的后端（smoke 交接）/, "the source attribute names the smoke hand-off");
   } finally {
@@ -4479,7 +4480,7 @@ test("G7: the Hyperbot-only guard rows wear the 新增 marker; long-standing row
     }));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const dot = '<span class="newdot" aria-hidden="true"></span><span class="new-tag">新增</span> ';
     for (const c of ["hyperbot", "hyperbot-ready", "hyperbot-submit", "hyperbot-dispatch"]) {
       assert.ok(html.includes(`<td>${dot}${c}`), `${c} must wear the 新增 marker`);
@@ -4490,6 +4491,115 @@ test("G7: the Hyperbot-only guard rows wear the 新增 marker; long-standing row
       "the marker's CSS ships with the report (self-contained)");
     assert.ok(html.includes(".be-badge {") && html.includes(".be-tag {"),
       "the backend badges' CSS ships with the report");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- [SD-PERF] G7 part 2: the two-block layout + the two new table columns --------
+// The owner asked for: a Chinese report filename, two fixed blocks (big-metric
+// curves you can expand into small-metric curves, then a current test table
+// that lists the big metric first and the small metrics under it), and two
+// columns worth reading — 起止打点 (the real event pair `xxx -> xxx`) and
+// 备注（计算方式）(how the number is produced). The section names tests have
+// anchored on for a year (历史趋势曲线 / 六指标卡片) stay in the page as the
+// block kickers, so every existing split-based assertion still lands.
+
+test("G7: the two-block layout numbers the big blocks and keeps the anchored section names", () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, "size.json"), JSON.stringify(SIZE_OK));
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
+    // Block 1: big-metric curves, expandable into the small ones.
+    assert.match(html, /<div class="section-title">一、大指标曲线图 <span class="section-sub">（点击卡片展开 \/ 收起该指标下的小指标曲线）<\/span><\/div>/,
+      "block 1 is the big-metric curve block, numbered and titled");
+    // Block 2: the current test table — big metric first, small metrics under it.
+    assert.match(html, /<div class="section-title">二、当前测试表格 <span class="section-sub">（先大指标，再小指标；/,
+      "block 2 is the current test table, numbered and titled");
+    // The anchored names remain, AFTER the numbered title and BEFORE the block
+    // content — every `split("历史趋势曲线")[1].split("CI 体系总览")[0]` in this
+    // suite relies on that order.
+    const iTrend = html.indexOf("历史趋势曲线");
+    const iCards = html.indexOf("六指标卡片");
+    const iGloss = html.indexOf("指标释义");
+    const iCi = html.indexOf("CI 体系总览");
+    assert.ok(iTrend > 0 && iCards > iTrend && iGloss > iCards && iCi > iGloss,
+      "anchored section names keep their order: 历史趋势曲线 → 六指标卡片 → 指标释义 → CI 体系总览");
+    assert.match(html, /<div class="section-kicker">大指标曲线 · 历史趋势曲线/);
+    assert.match(html, /<div class="section-kicker">当前测试 · 六指标卡片/);
+    // The "六指标卡片" block's slice (used by the ⑤ tests) still contains the cards.
+    const cardsSection = html.split("六指标卡片")[1].split("CI 体系总览")[0];
+    assert.ok(cardsSection.includes("① 安装包大小"), "the six cards still sit in the 六指标卡片 slice");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("G7: the current-test table carries 起止打点 (real event pair) and 备注（计算方式） columns", () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, "perf-1-installer-size-win.json"), JSON.stringify({
+      ...SIZE_OK,
+      rows: [
+        { component: "installer", durationMs: 587, verdict: "ok", budget: 830, sessionKind: "size" },
+        { component: "backend", durationMs: 934.6, verdict: "ok", budget: 1430, sessionKind: "size" },
+        { component: "hyperbot", durationMs: 402.1, verdict: "observed", budget: null, sessionKind: "size" },
+      ],
+    }));
+    writeFileSync(join(dir, "perf-3-cold-start-win.json"), JSON.stringify({
+      machine: "ci-test", generatedAt: "t", kind: "cold-start", exitCode: 0,
+      rows: [
+        { component: "shell-boot", durationMs: 6170, verdict: "ok", budget: 30000, sessionKind: "first" },
+        { component: "hyperbot-ready", durationMs: 12600, verdict: "observed", budget: 160000, sessionKind: "first" },
+        { component: "api-ready", durationMs: 3000, verdict: "ok", budget: 8000, sessionKind: "first" },
+        { component: "jw-ready", durationMs: null, verdict: "skipped", budget: 20000, sessionKind: "first", note: "jw-skipped 豁免" },
+      ],
+    }));
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
+    // Header order: 组件 / 测量值 / 预算 / 判定 / 起止打点 / 备注（计算方式）.
+    assert.match(html, /<thead><tr><th>组件<\/th><th>测量值<\/th><th>预算<\/th><th>判定<\/th><th>起止打点<\/th><th>备注（计算方式）<\/th><\/tr><\/thead>/,
+      "the table header carries the two new columns in the asked-for order");
+    // 起止打点 is the REAL event pair from the parser's pair table. Scope the
+    // lookup to the 六指标卡片 block: the trend cards (part one) render rows
+    // with the same component names but no 起止打点 cell.
+    const cards = html.split("六指标卡片")[1].split("指标释义")[0];
+    const stripTags = (s) => s.replace(/<[^>]+>/g, "");
+    const rows = [...cards.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].map((m) => m[1].trim());
+    const spanOf = (comp) => {
+      const row = rows.find((r) => {
+        const first = /^<td>([\s\S]*?)<\/td>/.exec(r)?.[1] ?? "";
+        const head = stripTags(first.split("<div")[0]).replace(/^新增\s*/, "").trim();
+        return head === comp;
+      });
+      return row ? /<td class="span-cell"><code>([^<]+)<\/code><\/td>/.exec(row)?.[1] : undefined;
+    };
+    assert.equal(spanOf("shell-boot"), "module-load → stack-spawned", "pair-row span is the real `from → to` events");
+    assert.equal(spanOf("hyperbot-ready"), "hyperbot-start → hyperbot-ready", "G1 pair row names its real events");
+    assert.equal(spanOf("api-ready"), "api-spawn → HEALTH-200", "cross-domain pair names both events");
+    assert.equal(spanOf("jw-ready"), "spawn-jw-app → IS-UP", "a skipped row still states its pair");
+    assert.match(spanOf("installer") ?? "", /statSync\(installer\)\.size → MB/,
+      "a non-timing row says so instead of faking an arrow");
+    assert.match(spanOf("hyperbot") ?? "", /piecesMB\.hyperbot → MB/,
+      "a size piece names its manifest key");
+    // Every span cell is `xxx → xxx` or an explicit non-timing statement —
+    // never an empty cell and never a bare component name (pairEventsOf's
+    // fallback for a component with no pair).
+    const spans = [...html.matchAll(/<td class="span-cell"><code>([^<]+)<\/code><\/td>/g)].map((m) => m[1]);
+    assert.ok(spans.length > 0, "span cells render");
+    for (const s of spans) {
+      assert.ok(s.includes("→") || s.includes("非时间量"), `span cell must be an arrow or an explicit non-timing note: ${s}`);
+      assert.ok(!/^[a-z0-9-]+$/.test(s), `span cell must not fall back to a bare component name: ${s}`);
+    }
+    // 备注（计算方式） explains how: a hand-written derivation for the row
+    // the owner reads first, and the gate's own note rides along for rows that
+    // carry one.
+    assert.match(html, /<td class="note">大指标 = setup\.exe 文件字节直接读取/,
+      "installer's 备注（计算方式） says how the big number is read");
+    assert.match(html, /<td class="note">[^<]*jw-skipped 豁免/, "the gate's own note rides along in 备注（计算方式）");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
