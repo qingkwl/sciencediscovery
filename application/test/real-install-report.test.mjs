@@ -3017,3 +3017,45 @@ test("SD-PERF-② F6: the trend does not plot two install spans as one line", (t
   assert.doesNotMatch(onInit.trend, /<title>自动化 · [^<]*57\.0s<\/title>/, "not the wizard tick");
 });
 
+
+// [SD-PERF] G10 (2026-12-16): the embedded Hyperbot runtime is reported as an
+// observation row (measured MB, no line yet) — never a green 通过, never a red
+// hang, and never counted into failures.
+test("G10: an observed hyperbot piece carries 观测中 and is not a failure", () => {
+  const data = { install: { dmgSizeBytes: 554 * 1024 ** 2, piecesMB: { backend: 948, hyperbot: 402.1 } } };
+  const automation = [{ size: { rows: [
+    { component: "installer", budget: 830, baselineMB: 554, regressionMB: 776, hangMB: 830, verdict: "ok" },
+    { component: "backend", budget: 1430, verdict: "ok" },
+  ] } }];
+  const rows = sizeRows(data, automation);
+  const hb = rows.find((r) => r.component === "hyperbot");
+  assert.ok(hb, "the hyperbot row appears when the manifest carries it");
+  assert.equal(hb.verdict, "observed");
+  assert.equal(hb.value, 402.1);
+  assert.equal(hb.budget, null);
+  assert.match(hb.note, /阶段 1 观测/);
+  assert.match(hb.note, /已含在 backend 内/);
+  assert.equal(sizeFailureCount(data, automation), 0, "an observation row never counts into failures");
+  assert.equal(worstOf(rows), "ok", "and it does not paint ① worse than a passing installer");
+
+  // Rendered: the row must say 观测中 rather than 通过/超时/未判定.
+  const html = renderHtml({
+    generatedAt: "2026-12-11T00:00:00.000Z",
+    budgetName: "real",
+    toleranceRatio: 1.4,
+    sources: {
+      api: { file: "api.log", size: 1, name: "api.log", otherCandidates: [] },
+      shell: { file: "shell.log", size: 1, name: "shell.log", otherCandidates: [] },
+    },
+    install: {
+      appPath: "x", appExists: true, version: "0.4.3", bundleCreatedAt: null, bundleSizeBytes: null,
+      dmgPath: "x.dmg", dmgSizeBytes: 554 * 1024 ** 2, dataDirCreatedAt: null, dataDir: null, gapMs: null,
+      piecesMB: { backend: 948, hyperbot: 402.1 }, piecesSource: "resources/version.json",
+      installerName: "安装包", installDurationMs: null, installDurationSource: null,
+      installDurationReason: null, installDurationSpan: null,
+    },
+    launches: [], reloadTails: [], chats: [], metrics: {},
+  }, { historyRoot: mkdtempSync(join(tmpdir(), "sd-real-hist-")) });
+  assert.match(html, /观测中/, "the rendered row carries the 观测中 label");
+  assert.match(html, /hyperbot/, "and the component name");
+});

@@ -563,7 +563,10 @@ function installFacts(installDirOverride = null) {
   facts.piecesMB = null;
   if (facts.appExists) {
     const res = join(appPath, "Contents", "Resources");
-    const pieces = { backend: "backend", "envs-template": "envs-template", python: "python", micromamba: "micromamba" };
+    // [SD-PERF] G10: hyperbot is a breakdown of backend (backend/hyperbot), the
+    // same directory the manifest records as piecesMB.hyperbot — measured here
+    // by the same `du` so the macOS walk reports the same key as the manifest.
+    const pieces = { backend: "backend", "envs-template": "envs-template", python: "python", micromamba: "micromamba", hyperbot: "backend/hyperbot" };
     const out = {};
     for (const [key, leaf] of Object.entries(pieces)) {
       const p = join(res, leaf);
@@ -1393,7 +1396,7 @@ const LAUNCH_SPAN_COMPONENT = { first: "wizard-ui-ready", warm: "ui-ready" };
 // LABEL says 口径错误, not 超时, but neither may be buried under an ok row.
 const SEVERITY = {
   hang: 5, misordered: 5, regression: 4, blocked: 3, "not-judged": 2, missing: 2,
-  ok: 1, skipped: 0, "not-applicable": 0,
+  ok: 1, observed: 1, skipped: 0, "not-applicable": 0,
 };
 
 export function worstOf(rows) {
@@ -1782,6 +1785,9 @@ const VERDICT_COLOR = {
   misordered: "#ef4444",
   blocked: "#f59e0b",
   skipped: "#64748b",
+  // [SD-PERF] G10 观测 — a measured value with no line yet. Blue, not grey:
+  // nothing is missing, the budget simply has not been set (phase 1).
+  observed: "#0ea5e9",
   "not-judged": "#94a3b8",
   missing: "#94a3b8",
   "not-applicable": "#94a3b8",
@@ -1813,6 +1819,7 @@ const VERDICT_LABEL = {
   misordered: "口径错误",
   blocked: "被上游阻塞",
   skipped: "跳过（合理）",
+  observed: "观测中",
   "not-judged": "未判定",
   missing: "缺失",
   "not-applicable": "无需看护",
@@ -2038,6 +2045,21 @@ export function sizeRows(data, automation) {
   const pieces = data.install?.piecesMB || {};
   for (const [key, value] of Object.entries(pieces)) {
     const budget = budgetFor(key);
+    // [SD-PERF] G10: the embedded Hyperbot runtime is recorded for
+    // observation only (no line yet). It carries its measured value and says
+    // so — never a green 通过, never a red hang, and it is not a missing
+    // budget in the sense the note says below.
+    if (key === "hyperbot" && budget === null) {
+      rows.push({
+        component: key,
+        value,
+        unit: "MB",
+        budget: null,
+        verdict: "observed",
+        note: "阶段 1 观测：尚无基线/超标线，待真机 Hyperbot 包实测后定线（阶段 2）；已含在 backend 内",
+      });
+      continue;
+    }
     rows.push({
       component: key,
       value,

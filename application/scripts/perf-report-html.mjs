@@ -210,6 +210,10 @@ const VERDICT_COLOR = {
   misordered: "#ef4444",
   blocked: "#f59e0b",
   skipped: "#64748b",
+  // [SD-PERF] G10 观测 — a measured value with no line yet (phase 1). Same
+  // grey/blue family as not-judged, a different WORD: nothing is missing, the
+  // budget simply has not been set.
+  observed: "#0ea5e9",
   "not-judged": "#94a3b8",
   // [SD-PERF-⑤b] 不适用 — the sub-metric had nothing to answer (one message
   // sent). Same grey family as skipped (nothing was measured), a different
@@ -241,6 +245,7 @@ const VERDICT_LABEL = {
   misordered: "口径错误",
   blocked: "被上游阻塞",
   skipped: "跳过（合理）",
+  observed: "观测中",
   "not-judged": "未判定",
   notApplicable: "不适用",
 };
@@ -368,6 +373,9 @@ const COMPONENT_GLOSS = {
   "envs-template": "环境模板体积（MB）",
   "python": "Python 运行时体积（MB）",
   "micromamba": "micromamba 体积（MB）",
+  // [SD-PERF] G10: embedded Hyperbot runtime, a subset of `backend` recorded
+  // separately for observation only (no line yet).
+  "hyperbot": "内嵌 Hyperbot 运行时体积（MB；已含在 backend 内，单列是为了按名字看见它的增长；阶段 1 仅观测）",
   "install-extract": "用户显式解包（`extract --to`）的墙钟耗时",
   "install-dit": "macOS 用 `ditto` 拷入应用的墙钟耗时",
   "install-nsis": "Windows 静默安装（安装器 /S + 停表）的墙钟耗时——默认后端（hyperbot）包走这条；与向导计时不是同一个量，趋势不混画",
@@ -441,7 +449,7 @@ const STAMP_DIR_RE = /^\d{8}-\d{6}$/;
 // the worse one; skipped/not-judged are exemptions, never measurements.
 // misordered ties with hang: the gate exits 1 on both, so a trend point must
 // not rank one above the other.
-const TREND_SEVERITY = { hang: 5, misordered: 5, regression: 4, blocked: 3, ok: 2, "not-judged": 1, skipped: 0 };
+const TREND_SEVERITY = { hang: 5, misordered: 5, regression: 4, blocked: 3, ok: 2, observed: 1, "not-judged": 1, skipped: 0 };
 
 function gateRowsFromDir(dir) {
   // one run dir -> { rows, machine } (rows: the flat gate rows of any
@@ -936,6 +944,11 @@ function worstRowVerdict(rows) {
   if (has("regression")) return "regression";
   if (has("not-judged") || has("blocked")) return "not-judged";
   if (has("skipped")) return "skipped";
+  // [SD-PERF] G10: an observation row (measured, no line yet) must not make
+  // the card read green on its own, but it also must not be laundered into
+  // 未判定 — a card with a real ok row plus an observation row keeps its ok.
+  if (has("ok")) return "ok";
+  if (has("observed")) return "observed";
   return "ok";
 }
 
@@ -1161,7 +1174,7 @@ let laterRows = [];
   // exemption rides in the note.
   // misordered ties with hang for the same reason as TREND_SEVERITY: the gate
   // exits 1 on both, so a merge must never rank one above the other.
-  const VERDICT_SEVERITY = { hang: 5, misordered: 5, regression: 4, blocked: 3, ok: 2, "not-judged": 1, skipped: 0 };
+  const VERDICT_SEVERITY = { hang: 5, misordered: 5, regression: 4, blocked: 3, ok: 2, observed: 1, "not-judged": 1, skipped: 0 };
   // merge by component: keep ONE row per component, preferring the worse
   // verdict; a tie prefers the first session (⑤'s own definition); the
   // other round's verdict is appended to the note so it is never lost.
