@@ -388,7 +388,7 @@ const COMPONENT_GLOSS = {
   "hyperbot": "内嵌 Hyperbot 运行时体积（MB；已含在 backend 内，单列是为了按名字看见它的增长；阶段 1 仅观测）",
   "install-extract": "用户显式解包（`extract --to`）的墙钟耗时",
   "install-dit": "macOS 用 `ditto` 拷入应用的墙钟耗时",
-  "install-nsis": "Windows 静默安装（安装器 /S + 停表）的墙钟耗时——默认后端（hyperbot）包走这条；与向导计时不是同一个量，趋势不混画",
+  "install-nsis": "Windows 静默安装（安装器 /S + 停表）的墙钟耗时——显式 opt-in（-Silent 或 SD_INSTALL_MODE=silent）才走这条；与向导计时不是同一个量，趋势不混画",
   "install-wizard": "Windows 驱动安装向导装一遍，读安装器自己掐的那一段（点「下一步」→ 完成页出现）",
   "processes": "残留进程数（卸载后仍指向安装位置或数据目录的进程）",
   "ports": "监听端口占用（仍由本应用进程持有的监听套接字数）",
@@ -472,7 +472,7 @@ const ROW_HOW_OVERRIDES = {
   "python": "分项直接读 version.json piecesMB，不相加。",
   "micromamba": "分项直接读 version.json piecesMB，不相加。",
   "hyperbot": "Hyperbot 内嵌 runtime 分项（已含在 backend 内），直接读；阶段 1 仅观测，阶段 2 定线后纳入回归判定。",
-  "install-nsis": "大指标 = NSIS /S 静默安装进程墙钟（脚本停表），不是小指标相加；Hyperbot 包走这条（默认后端）。",
+  "install-nsis": "大指标 = NSIS /S 静默安装进程墙钟（脚本停表），不是小指标相加；仅在显式 -Silent / SD_INSTALL_MODE=silent 时走这条（Q3 起所有包默认走向导计时）。",
   "install-wizard": "向导分支：读安装器自己掐的「目录页下一步 → 完成页」两跳（installer.nsh SdFinishPageShown 写 wizard duration）。",
   "install-dit": "macOS：ditto 把 .app 拷入临时目标目录的墙钟。",
   "install-extract": "Linux：`extract --to` 解包临时目录的墙钟。",
@@ -1056,9 +1056,9 @@ function docWithRows(doc, id, title, unit, makeHint, metricId = null) {
 docWithRows(sizeDoc, "size", "① 安装包大小", "MB", () => `installer ${sizeDoc.installer?.mb ?? "—"}MB · platform ${sizeDoc.platform ?? "—"}`, "1-installer-size");
 // ②'s automation line is not the same shape on both platforms, and the hint
 // must not claim it is: macOS times a `ditto` copy into a temp dir, Windows
-// either drives the install wizard and reads the installer's own two page
-// ticks (the jiuwenswarm pack) or runs the installer /S under a stopwatch (the
-// default hyperbot pack — upstream's own measurement, not a retired one).
+// drives the install wizard and reads the installer's own two page ticks for
+// EVERY package (Q3: hyperbot and jiuwenswarm alike); upstream's /S
+// stopwatch is kept as an explicit opt-in (install-nsis).
 // `span` names the quantity that was read and `component` the branch that
 // ran; a pre-stamp row carries only the component. An unrecognised component
 // falls back to a neutral label rather than naming a tool that did not run.
@@ -2268,7 +2268,7 @@ const ciOverview = `
     <thead><tr><th>指标</th><th>门禁</th><th>数据源</th><th>hang 线（绝对）</th><th>regression 线（基线×1.4）</th></tr></thead>
     <tbody>
       <tr><td>① 安装包大小</td><td>perf-1-installer-size.mjs</td><td>DMG stat + version.json piecesMB</td><td>830MB（installer）</td><td>776MB</td></tr>
-      <tr><td>② 安装时长</td><td>perf-2-install-duration-mac.sh / -win.ps1</td><td>ditto 计时 / NSIS /S 计时</td><td>180s</td><td>60.2s</td></tr>
+      <tr><td>② 安装时长</td><td>perf-2-install-duration-mac.sh / -win.ps1</td><td>ditto 计时 / 向导计时（默认）</td><td>180s</td><td>60.2s</td></tr>
       <tr><td>③ 首次初始化</td><td>perf-gate.mjs（smoke round 0 向导轮）</td><td>shell.log 时间线（窗口内 5 个组件 + 大数字行 wizard-ui-ready）</td><td>per-component（见明细）</td><td>per-component</td></tr>
       <tr><td>④ 热启动</td><td>perf-gate.mjs（smoke 末轮 warm 会话）</td><td>同一日志的 warm 会话（窗口内 5 个组件 + 大数字行 ui-ready）</td><td>per-component</td><td>per-component</td></tr>
       <tr><td>⑤ 首对话</td><td>perf-gate.mjs（api 域 10 项）</td><td>api.log [api] sd-perf 打点</td><td>per-component</td><td>per-component</td></tr>

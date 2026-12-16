@@ -3920,20 +3920,29 @@ test("SD-PERF-③: every launch pair the parser knows carries a gloss", async ()
 
 const d5Gate = () => readFileSync(join(here, "scripts", "perf-2-install-duration-win.ps1"), "utf8");
 
-test("D5 wizard gate: on a jiuwenswarm package it drives the wizard and never passes /S", () => {
+test("D5 wizard gate: every package (hyperbot included) drives the wizard by default and never passes /S", () => {
   // The single most load-bearing line. With /S the wizard has no pages, so
   // neither end of the measured span exists and the installer writes no
   // wizard duration line at all.
   //
-  // Scope note (2026-12-16, after the Hyperbot rebase): the gate now installs
-  // ONE of two ways, chosen by the package's agent backend. The wizard branch
-  // is the jiuwenswarm one; the repository-default hyperbot package keeps
-  // upstream's /S silent install. So "/S must not appear" is no longer a
-  // file-wide truth — it is a truth about the wizard branch, and that branch
-  // must be reached by the backend switch rather than being unconditional.
+  // Scope note (Q3, 2026-12-16): the owner's metric 2 IS the wizard span
+  // (Next click -> finish page), so the wizard branch is now the DEFAULT for
+  // every package regardless of agent backend. The package backend no longer
+  // selects the branch; upstream's /S silent install is an explicit opt-in
+  // (-Silent or SD_INSTALL_MODE=silent) and keeps its own component name.
   const ps1 = d5Gate();
-  assert.match(ps1, /\$wizardMode\s*=\s*\(\$env:SD_PACKAGE_BACKEND\s*-eq\s*"jiuwenswarm"\)/,
-    "the wizard branch must be selected by the package's backend, exactly as the installer step was");
+  assert.match(ps1, /\$installMode\s*=\s*"wizard"/,
+    "the default install mode must be the wizard (Q3)");
+  assert.match(ps1, /\$wizardMode\s*=\s*\(\$installMode\s*-eq\s*"wizard"\)/,
+    "the wizard branch must be derived from the (default-wizard) install mode");
+  assert.match(ps1, /\[switch\]\$Silent/,
+    "the silent /S install must be an explicit opt-in switch");
+  assert.match(ps1, /if\s*\(\$Silent\)\s*\{\s*\$installMode\s*=\s*"silent"\s*\}/,
+    "passing -Silent must select the silent branch");
+  assert.match(ps1, /if\s*\(\$env:SD_INSTALL_MODE\)\s*\{\s*\$installMode\s*=\s*\$env:SD_INSTALL_MODE\.ToLower\(\)\s*\}/,
+    "SD_INSTALL_MODE must be the env-var opt-in for the install mode");
+  assert.ok(!/\$wizardMode\s*=\s*\(\$env:SD_PACKAGE_BACKEND\s*-eq\s*"jiuwenswarm"\)/.test(ps1),
+    "the wizard branch must no longer be gated on the jiuwenswarm backend");
   const wizardLaunch = /if\s*\(\$wizardMode\)\s*\{[\s\S]{0,500}?-ArgumentList\s+"\/D=\$InstallDir"/.exec(ps1);
   assert.ok(wizardLaunch, "the wizard branch must launch the installer interactively, targeting its own throwaway dir");
   // Scope to the launch statement's own line: the silent branch's "/S /D="
@@ -3969,10 +3978,10 @@ test("D5 wizard gate: the .onInit span is a labelled fallback, never judged as m
   const ps1 = d5Gate();
   assert.match(ps1, /\$span\s*=\s*"onInit"/,
     "the fallback span must be named as what it is");
-  // `onInit` rather than `not wizard`: after the backend split the silent
-  // branch reports span="silent", which IS judged (against upstream's
-  // baseline) — so "everything that is not the wizard span is not judged"
-  // would wrongly make the repository-default branch unjudged.
+  // `onInit` rather than `not wizard`: the opt-in silent branch reports
+  // span="silent", which IS judged (against upstream's baseline) — so
+  // "everything that is not the wizard span is not judged" would wrongly
+  // make the opt-in silent branch unjudged.
   assert.match(ps1, /elseif\s*\(\$span\s*-eq\s*"onInit"\)\s*\{[\s\S]{0,200}not-judged/,
     "the .onInit span must be reported and NOT judged — judging it would fail the build on a quantity nobody watches");
 });
@@ -4002,16 +4011,16 @@ test("D5 wizard gate: no regression baseline is carried over from the /S span", 
     "the /S-span baseline must not leak into the wizard branch — it would judge metric 2 against a number that was never metric 2");
 });
 
-test("D5 silent gate: the repository-default branch is upstream's, unchanged", () => {
-  // The inverse pin. The Hyperbot rebase made the wizard install the
-  // jiuwenswarm branch; everything else (the hyperbot package, and any run
-  // that does not name a backend) must keep the upstream silent install
-  // exactly: /S, timed to process exit, judged against perf-budget.json's
-  // install baseline with 71000 as the floor, and reported under the
-  // `install-nsis` marker the reader already parses.
+test("D5 silent gate (explicit opt-in): upstream's /S branch is kept unchanged", () => {
+  // The inverse pin. After Q3 the WIZARD is the default branch for every
+  // package; upstream's silent install is an explicit opt-in (-Silent or
+  // SD_INSTALL_MODE=silent) and must keep the upstream shape exactly: /S,
+  // timed to process exit, judged against perf-budget.json's install baseline
+  // with 71000 as the floor, and reported under the `install-nsis` marker the
+  // reader already parses.
   //
   // Without this pin a later edit to the wizard branch (a shared variable, a
-  // moved line) could silently change what the default package measures.
+  // moved line) could silently change what the opt-in silent measurement is.
   const ps1 = d5Gate();
   const silentLaunch = /else\s*\{\s*\r?\n\s*#[^\n]*\r?\n(?:\s*#[^\n]*\r?\n)*\s*\$proc\s*=\s*Start-Process[\s\S]{0,160}?-ArgumentList\s*"\/S \/D=\$InstallDir"/.exec(ps1);
   assert.ok(silentLaunch, "the non-wizard branch must run the SILENT install: /S plus /D, as upstream does");
@@ -4031,12 +4040,12 @@ test("D5 silent gate: the repository-default branch is upstream's, unchanged", (
 
 test("D5 wizard gate: the row names its span, so the report cannot mislabel it", () => {
   const ps1 = d5Gate();
-  // The component names the BRANCH that ran. The Hyperbot rebase made the
-  // default pack a silent install, and that row used to be stamped
-  // `install-wizard` too — so the ② trend (keyed on component) drew the
-  // wizard's page-tick span and the /S stopwatch on one axis, and a report
-  // labelled upstream's silent sample 「向导计时」. The timeline line above it
-  // already said `install-nsis`; the row must agree with it.
+  // The component names the BRANCH that ran. The wizard is the default
+  // (Q3), and the opt-in silent /S branch must still be stamped
+  // `install-nsis` (not `install-wizard`) — the ② trend is keyed on component,
+  // so stamping the /S stopwatch as the wizard branch would draw two different
+  // quantities on one axis and label upstream's silent sample 「向导计时」.
+  // The timeline line above already says `install-nsis`; the row must agree.
   assert.match(ps1, /component\s*=\s*if\s*\(\$wizardMode\)\s*\{\s*"install-wizard"\s*\}\s*else\s*\{\s*"install-nsis"\s*\}/,
     "the row's component must follow the branch: the wizard drove it, or the silent install did — never one name for both");
   // The first version asserted `span = $span` and a mutation that wrote
@@ -4118,13 +4127,13 @@ test("D5 wizard gate: the report's glossary and timer label know the new compone
     "the glossary must define the new component, or a win report falls back to a bare row");
   assert.match(report, /row\?\.component === "install-wizard"/,
     "and the timer label must branch on it rather than falling through to a neutral string");
-  // …and the silent row is a CURRENT measurement (the default pack), not a
+  // …and the silent row is a CURRENT measurement (the explicit opt-in), not a
   // retired one: it keeps its gloss and its own timer label, so the two
   // spans are told apart on the card too.
   assert.match(report, /"install-nsis":/,
-    "the glossary must still define install-nsis — it is the default pack's measurement, not a retired one");
+    "the glossary must still define install-nsis — it is the explicit-opt-in silent measurement, not a retired one");
   assert.ok(!/install-nsis":\s*"[^"]*(旧口径|已停用)/.test(report),
-    "install-nsis must not be described as retired: the hyperbot package measures with it on every run");
+    "install-nsis must not be described as retired: -Silent / SD_INSTALL_MODE=silent still measures with it");
   assert.match(report, /row\?\.component === "install-nsis"/,
     "and the timer label must branch on it rather than falling through to a neutral string");
 });
