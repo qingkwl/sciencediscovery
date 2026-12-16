@@ -406,15 +406,28 @@ function judgeRows(window, outcome, laterRows, isFirstAnswered) {
   // is not a conversation — so ⑤ is not lost to a user pressing cancel.
   const firstAnswered = windows.findIndex((win) => windowOutcome(win).outcome === "answered");
 
-const judged = windowsWithModel.map((w, i) => {
+  // [SD-PERF-⑤b] The LATER chats start AFTER that first ANSWERED one. The
+  // parser's laterChatRows() slices chatWindows()[1..], which agrees with ⑤
+  // only when window 0 answered. With a cancelled/failed run in front, the
+  // answered window is ⑤ AND would also be filed as ⑤b — the same number
+  // under two names. Slicing the source events at the first answered window
+  // makes laterChatRows() see its windows[0] as ⑤ and windows[1..] as ⑤b,
+  // the same rule the desktop path applies to a plain log. When nothing
+  // answered (firstAnswered < 0) the source stays whole, so an all-unanswered
+  // / all-unclosed log keeps its existing later-chat report.
+  const laterSource = firstAnswered > 0
+    ? [...events.slice(starts[firstAnswered]), ...modelEvents]
+    : [...events, ...modelEvents];
+  const laterDurations = componentDurations(laterSource)
+    .filter((d) => LATER_CHAT_COMPONENTS.includes(d.component));
+
+  const judged = windowsWithModel.map((w, i) => {
   // windowOutcome reads only api events, so it runs on the api-only slice —
   // the appended model events are irrelevant to it and must not change which
   // shape a window is classified as.
   const outcome = windowOutcome(windows[i]);
   const isLast = i === windowsWithModel.length - 1;
-  const laterRows = isLast
-    ? componentDurations([...events, ...modelEvents]).filter((d) => LATER_CHAT_COMPONENTS.includes(d.component))
-    : [];
+  const laterRows = isLast ? laterDurations : [];
   // Only windows AFTER the first answered one drop their ⑤ rows. A window
   // BEFORE it (cancelled, failed, never closed) keeps them: a never-closed
   // run's `first-chat-e2e` is the hang this gate must report, and the
