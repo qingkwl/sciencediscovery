@@ -587,10 +587,11 @@ function noUserDataSession(opts) {
   return splitSessions(parsePerfTimeline(noUserDataLines(opts).join("\n")))[0];
 }
 
-test("SD-PERF-③: the no-user-data cold start measures click → model-config page (18s shape)", () => {
+test("SD-PERF-③: the no-user-data cold start measures 「正在准备工作环境」 → model-config page (B 口径 2026-12-16)", () => {
   const rows = durationRows(noUserDataSession());
-  // 29419 - 10936 = 18483ms, which is what the owner's stopwatch read as 18s.
-  assert.equal(rows["wizard-ui-ready"], 18483, "wizard-next-click → UI-PAINTED(screen=setup)");
+  // [用户口径 B] 起点 startupFlow-enter（「正在准备工作环境」加载页出现），
+  // 不再用 wizard-next-click（点「下一步」）。29419 - 10938 = 18481ms。
+  assert.equal(rows["wizard-ui-ready"], 18481, "startupFlow-enter → UI-PAINTED(screen=setup)");
   // And the row a reader compares against the WITH-data figure must NOT
   // report this launch: it painted `setup`, not the workspace.
   assert.equal(rows["ui-ready"], null, "a no-data launch does not report under the with-data row");
@@ -625,10 +626,11 @@ test("SD-PERF-③: the screen label decides which row a launch files under", () 
   // answering its own question. What the label decides is WHICH row files.
   const asSetup = durationRows(noUserDataSession({ screen: "setup" }));
   const asReady = durationRows(noUserDataSession({ screen: "ready" }));
-  assert.equal(asSetup["wizard-ui-ready"], 18483, "click → UI-PAINTED(screen=setup)");
+  assert.equal(asSetup["wizard-ui-ready"], 18481, "startupFlow-enter → UI-PAINTED(screen=setup)");
   assert.equal(asSetup["ui-ready"], null, "nothing filed under the with-data row");
   assert.equal(asReady["wizard-ui-ready"], null, "nothing filed under the no-data row");
-  // 29419 - 10938: fromFlow origin, i.e. excluding the 10506ms wizard dwell.
+  // 29419 - 10938: same startupFlow-enter origin — ③ and ④ share the origin,
+  // the screen label alone decides which row files.
   assert.equal(asReady["ui-ready"], 18481, "the with-data row files this launch instead");
 });
 
@@ -667,28 +669,28 @@ test("SD-PERF-③: a launch that never painted still hangs (the exemption is not
   assert.equal(judged.summary.hang, 2, "two rows, two different launches, both red");
 });
 
-test("SD-PERF-③: the wizard row distinguishes 'no wizard' from 'wizard opened, no click stamp'", () => {
-  // Both shapes leave wizard-next-click absent, and they are different facts.
-  // The archived 2026-12-14 log is the second: the wizard plainly opened
-  // (wizard-mode-enter at 432ms) but the build predates the click stamp.
-  // Calling that "this launch did not go through the first-run wizard" would
-  // be false about a launch that did, and would tell a reader the smoke
-  // never exercised the wizard.
-  const withWizard = judgeSession(noUserDataSession({ click: false }));
-  const row = withWizard.rows.find((r) => r.component === "wizard-ui-ready");
-  assert.equal(row.verdict, "skipped");
-  assert.match(row.note ?? "", /wizard-mode-enter is/, "the wizard DID open — say so");
-  assert.match(row.note ?? "", /predates the wizard-next-click stamp/, "and name the other possible reason");
-  assert.doesNotMatch(row.note ?? "", /did not go through the first-run wizard/, "never claim the wizard was skipped");
+test("SD-PERF-③: the no-data row measures from startupFlow-enter, no click stamp needed (B 口径)", () => {
+  // [用户口径 B 2026-12-16] ③ 起点 = startupFlow-enter（「正在准备工作环境」加载页
+  // 出现），不再依赖 wizard-next-click（点「下一步」）。因此：
+  //   - 日志缺 click 打点照样能测（起点是 startupFlow-enter）；
+  //   - 但有数据启动画的是 ready 屏，由 toScreen 给 notApplicable，不是 ③。
+  const noClick = judgeSession(noUserDataSession({ click: false }));
+  const row = noClick.rows.find((r) => r.component === "wizard-ui-ready");
+  assert.equal(row?.verdict, "ok", "the row no longer depends on the click stamp");
+  assert.equal(row?.durationMs, 18481, "still 29419 - 10938");
 
-  // The genuine no-wizard launch keeps the original sentence.
-  const noWizard = judgeSession(splitSessions(parsePerfTimeline(
-    noUserDataLines({ click: false }).filter((l) => !l.includes("wizard-mode-enter")).join("\n"),
-  ))[0]);
-  const row2 = noWizard.rows.find((r) => r.component === "wizard-ui-ready");
-  assert.equal(row2.verdict, "skipped");
-  assert.match(row2.note ?? "", /did not go through the first-run wizard/);
-  assert.equal(noWizard.summary.hang, 0, "a launch with data is healthy");
+  // A launch that painted the workspace and never a setup screen: ③ is
+  // notApplicable (wrong screen painted), not a hang.
+  const withData = judgeSession(splitSessions(parsePerfTimeline([
+    "2026-12-14T09:53:52.087Z [perf] module-load elapsed=0ms",
+    "2026-12-14T09:53:52.515Z [perf] startupFlow-enter elapsed=432ms",
+    "2026-12-14T09:53:52.700Z [perf] bootstrapPackaged-enter elapsed=615ms provisioning=true",
+    "2026-12-14T09:53:53.658Z [perf] stack-spawned elapsed=1572ms pid=18856",
+    "2026-12-14T09:54:01.482Z [perf] loadUi-loadURL elapsed=9395ms ui=http://127.0.0.1:4310",
+    "2026-12-14T09:54:07.482Z [perf] UI-PAINTED elapsed=15395ms screen=ready",
+  ].join("\n")))[0]);
+  const row2 = withData.rows.find((r) => r.component === "wizard-ui-ready");
+  assert.equal(row2, undefined, "a launch with data drops ③ (notApplicable outside the window)");
 });
 
 test("SD-PERF-③④: only components wholly inside the launch window are judged", () => {
