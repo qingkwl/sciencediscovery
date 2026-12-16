@@ -1549,33 +1549,30 @@ function automationMetric(run, id, realSpan = null) {
     return { v: hit.durationMs, verdict: hit.verdict, budget: hit.budget ?? null };
   }
   if (id === "first-chat") {
-    // ⑤'s headline is the APP'S OWN TIME (first-chat-app), never a sum of the
-    // api segments: they nest (agent-build wraps skills-import, first-byte
-    // contains model-dispatch), so adding them double-counts the very window
-    // being reported — and the whole window (first-chat-e2e) is dominated by
-    // the MODEL's round trip, which is why the owner asked for the model
-    // segment to be removed. The window is still carried as `windowMs` so the
-    // report can print both halves and the 「已去除模型」 label means something.
-    let row = null;
+    // [SD-PERF-⑤] Q1 (2026-12-16): ⑤'s headline is the WHOLE WINDOW
+    // (first-chat-e2e, run-enqueue-enter → first-chat-run-end-mark) — the
+    // user's own timing definition. The model-removed first-chat-app is a
+    // small metric, never the headline; the window row is the one required.
     let windowRow = null;
+    let appRow = null;
     for (const s of run.sessions?.sessions || []) {
       const rows = s.rows || [];
-      if (!row) {
-        const hit = rows.find((r) => r.component === "first-chat-app" && typeof r.durationMs === "number");
-        if (hit) row = hit;
-      }
       if (!windowRow) {
         const hit = rows.find((r) => r.component === "first-chat-e2e" && typeof r.durationMs === "number");
         if (hit) windowRow = hit;
       }
+      if (!appRow) {
+        const hit = rows.find((r) => r.component === "first-chat-app" && typeof r.durationMs === "number");
+        if (hit) appRow = hit;
+      }
     }
-    if (!row) return null;
+    if (!windowRow) return null;
     return {
-      v: row.durationMs,
-      verdict: row.verdict,
-      budget: row.budget ?? null,
-      windowMs: windowRow ? windowRow.durationMs : null,
-      modelMs: typeof row.modelMs === "number" ? row.modelMs : null,
+      v: windowRow.durationMs,
+      verdict: windowRow.verdict,
+      budget: windowRow.budget ?? null,
+      appMs: appRow ? appRow.durationMs : null,
+      modelMs: typeof appRow?.modelMs === "number" ? appRow.modelMs : null,
     };
   }
   if (id === "uninstall") {
@@ -1717,10 +1714,12 @@ export function realMetrics(data, automation) {
     };
   }
 
-  // ⑤ — the app's OWN time in the first chat, model segment removed. This is
-  // the number the owner hand-times against, so it must be the one the card
-  // shows; the whole window (which contains the provider's round trip) is
-  // carried alongside it and the note says so.
+  // ⑤ — the WHOLE WINDOW of the first chat (first-chat-e2e, run-enqueue-enter
+  // → first-chat-run-end-mark), the owner's own timing definition (Q1
+  // 2026-12-16). The model-removed first-chat-app is a SMALL metric carried
+  // alongside (appMs), never the headline: an unlabelled app-time number is
+  // indistinguishable from a whole-window number, and the two differ by more
+  // than 2x on one machine, so the note states the split.
   const chat = pickFirstChat(data.chats);
   const app = (chat?.rows || []).find((r) => r.component === "first-chat-app" && typeof r.durationMs === "number");
   const e2e = (chat?.rows || []).find((r) => r.component === "first-chat-e2e" && typeof r.durationMs === "number");
@@ -1736,25 +1735,26 @@ export function realMetrics(data, automation) {
   const modelNames = chat?.accounting?.modelNames
     ?? app?.modelNames
     ?? [];
+  const windowMs = e2e ? e2e.durationMs : (chat?.accounting?.windowMs ?? null);
+  const appMs = app ? app.durationMs : null;
   out["first-chat"] = {
-    v: app ? app.durationMs : null,
+    v: e2e ? e2e.durationMs : null,
     unit: "ms",
-    budget: app?.budget ?? null,
-    verdict: app ? app.verdict : chat ? "not-judged" : "missing",
-    windowMs: e2e ? e2e.durationMs : (chat?.accounting?.windowMs ?? null),
+    budget: e2e?.budget ?? null,
+    verdict: e2e ? e2e.verdict : chat ? "not-judged" : "missing",
+    windowMs,
+    appMs,
     modelMs: typeof app?.modelMs === "number"
       ? app.modelMs
       : (typeof chat?.accounting?.modelMs === "number" ? chat.accounting.modelMs : null),
-    modelRemoved: true,
     chatOrdinal,
     dataDirCold,
     modelNames,
-    // The note is the requirement: the report must SAY the model time was
-    // removed. An unlabelled app-time number is indistinguishable from a
-    // whole-window one, and the two differ by more than 2x on one machine.
-    note: app
-      ? `已去除模型：整窗 ${e2e ? e2e.durationMs : chat?.accounting?.windowMs ?? "?"}ms − 模型段 ${app.modelMs ?? "?"}ms`
-      : chat ? "没有 first-chat-app 行（窗口内没有模型记录，⑤ 无法拆分）" : "日志里没有对话",
+    // The note is the requirement: the report must SAY the big number is the
+    // window and that the model-removed number is a separate small metric.
+    note: e2e
+      ? `大数字 = 整窗（含模型往返）；小指标 软件自身耗时（已去除模型）${appMs === null ? "未量到" : `${appMs}ms`} = 整窗 ${windowMs}ms − 模型段 ${app?.modelMs ?? chat?.accounting?.modelMs ?? "?"}ms`
+      : chat ? "没有 first-chat-e2e 行（窗口未闭合）" : "日志里没有对话",
   };
 
   // ⑥ — macOS has nothing to sweep.
@@ -2288,10 +2288,10 @@ const COMPARABILITY = {
   // them would double-count overlapping segments and stray outside the span.
   "session-first": "同一口径：取单值 wizard-ui-ready（「正在准备工作环境」→「选择一个模型提供方」出图，startupFlow-enter → UI-PAINTED screen=setup），和人工掐秒表是同一段；下方组件只列起点、终点都落在这段窗口内的。",
   "session-warm": "同一口径：取单值 ui-ready（「正在准备工作环境」→ 对话界面出图），和人工掐秒表是同一段；下方组件只列起点、终点都落在这段窗口内的。",
-  // ⑤'s headline is the SOFTWARE's own time: the whole window minus the model
-  // segment(s) inside it (first-chat-app), never the whole window — the
-  // window contains the provider's round trip.
-  "first-chat": "同一口径：first-chat-app = 整窗（run-enqueue → run 终态）减去落在窗口内的模型段（已去除模型）。",
+  // [SD-PERF-⑤] Q1 (2026-12-16): ⑤'s headline is the WHOLE WINDOW
+  // (first-chat-e2e, run-enqueue → run 终态), the user's own timing
+  // definition; first-chat-app (model removed) is a small metric listed apart.
+  "first-chat": "同一口径：大数字 = 整窗 first-chat-e2e（run-enqueue → run 终态，含模型往返）；小指标 first-chat-app = 整窗减去落在窗口内的模型段（已去除模型），分列不混用。",
   // The reason ⑥ is not comparable depends on the host. Hard-coding the macOS
   // story makes the card state something false on Linux and Windows, where an
   // installer-style uninstall does exist and simply did not run here.

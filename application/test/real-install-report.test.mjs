@@ -2391,10 +2391,14 @@ test("⑤ reads the run that answered, not the first enqueue in the file", (t) =
   const m = realMetrics(data, []);
   assert.equal(typeof m["first-chat"].v, "number",
     "a log containing a good first chat must never report ⑤ as missing");
-  assert.equal(m["first-chat"].v, picked.durations["first-chat-app"],
-    "the metric-level ⑤ is that run's app time (window − model segment)");
-  assert.equal(m["first-chat"].v, picked.durations["first-chat-e2e"] - 1000,
-    "5 首对话 = 整窗 − 窗口内模型段");
+  // [SD-PERF-⑤] Q1 (2026-12-16): the metric-level ⑤ is the WHOLE WINDOW
+  // (first-chat-e2e); the model-removed app time rides alongside as appMs.
+  assert.equal(m["first-chat"].v, picked.durations["first-chat-e2e"],
+    "the metric-level ⑤ is that run's whole window (first-chat-e2e)");
+  assert.equal(m["first-chat"].v, picked.durations["first-chat-app"] + 1000,
+    "5 首对话 = 整窗 = 应用自身耗时 + 窗口内模型段");
+  assert.equal(m["first-chat"].appMs, picked.durations["first-chat-app"],
+    "the model-removed small metric is carried alongside as appMs");
   assert.notEqual(m["first-chat"].verdict, "missing");
 });
 

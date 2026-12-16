@@ -3038,12 +3038,17 @@ test("⑤ names the model kind beside its number: a mock run is labelled mock in
     assert.match(html, /⑤ 首对话本次使用 <b>mock 模型（打桩，非真实模型）（sd-mock，模型段 1\.0s）<\/b>/,
       "the banner says which model answered ⑤");
     // The headline: the kind is a tag beside the big number, not a hint below.
-    assert.match(html, /<span class="span-label">软件自身耗时<\/span>\s*<span class="span-value">11\.0s<\/span>\s*<span class="model-kind kind-mock">mock 模型（打桩）<\/span>/,
-      "the big number wears a mock tag");
-    assert.match(html, /mock 几乎不花时间，所以软件自身耗时与整窗接近；这个数不能和真实模型的手测整段直接比/,
-      "a mock run says why app time ≈ window and that it is not comparable to a real-model timing");
+    // Q1 (2026-12-16): the big number is the WHOLE WINDOW (first-chat-e2e,
+    // 12.0s), and first-chat-app (11.0s, 已去除模型) is a small metric listed
+    // beneath it — never the big number.
+    assert.match(html, /<span class="span-label">首对话整窗（含模型往返）<\/span>\s*<span class="span-value">12\.0s<\/span>\s*<span class="model-kind kind-mock">mock 模型（打桩）<\/span>/,
+      "the big number (whole window) wears a mock tag");
+    assert.match(html, /<p class="hint">小指标（另列，不混用）：<b>软件自身耗时<\/b> 11\.0s（已去除模型）= 整窗 12\.0s − 模型段 1\.0s（1 次调用）<\/p>/,
+      "the model-removed app time is a separately labelled small metric, never the big number");
+    assert.match(html, /mock 几乎不花时间，所以整窗与软件自身耗时接近；这个数不能和真实模型的手测整段直接比/,
+      "a mock run says why window ≈ app time and that it is not comparable to a real-model timing");
     // The curve: a reader who only sees the chart is told the kind too.
-    assert.match(html, /指标曲线 · 软件自身耗时（已去除模型 · mock 模型（打桩））/,
+    assert.match(html, /指标曲线 · 首对话整窗（含模型往返 · mock 模型（打桩））/,
       "the curve's label names the mock");
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -3067,7 +3072,7 @@ test("⑤ names the model kind beside its number: a real-model run is labelled �
       "the banner names the real model");
     assert.match(html, /<span class="model-kind kind-real">真实模型<\/span>/,
       "the big number wears the real-model tag");
-    assert.match(html, /指标曲线 · 软件自身耗时（已去除模型 · 真实模型）/,
+    assert.match(html, /指标曲线 · 首对话整窗（含模型往返 · 真实模型）/,
       "the curve's label names the real model");
     assert.doesNotMatch(html, /class="model-kind kind-mock"/, "no mock tag on a real-model run");
     assert.doesNotMatch(html, /mock 几乎不花时间/, "no mock caveat on a real-model run");
@@ -3443,8 +3448,9 @@ test("⑤'s curve draws no point for a run with no window row (never a segment a
   mkdirSync(dir, { recursive: true });
   try {
     // The older run: segments only, no window row and no app-time row at all —
-    // the pre-upgrade shape. ⑤'s series takes first-chat-app, so a run without
-    // it must contribute NOTHING to the curve.
+    // the pre-upgrade shape. [SD-PERF-⑤] Q1 (2026-12-16): ⑤'s series takes the
+    // whole window (first-chat-e2e), so a run without it contributes NOTHING
+    // to the curve (it never falls back to first-chat-app or a segment).
     const legacy = JSON.parse(JSON.stringify(SESSIONS_E2E));
     legacy.generatedAt = "2026-01-01T00:00:00.000Z";
     legacy.sessions[0].rows = legacy.sessions[0].rows.filter(
@@ -3462,34 +3468,25 @@ test("⑤'s curve draws no point for a run with no window row (never a segment a
     // and stop at its closing tag. Slicing further would run into the card's
     // component-detail rows, where a 3.0s first-byte is CORRECT and expected.
     //
-    // The anchor follows the label: it read 端到端窗口 until the owner settled
-    // ⑤ as the software's OWN time (window minus the model segment), at which
-    // point the curve's label became 软件自身耗时（已去除模型）. An anchor
-    // pinned to the old wording would have made this test pass for the wrong
-    // reason — indexOf returning -1 and the asserts below reading the whole
-    // document instead of the curve.
-    //
-    // [SD-PERF-⑤] The label now also names WHICH model answered — 软件自身耗时
-    // （已去除模型 · mock 模型（打桩）） or … · 真实模型 — so the anchor is the
-    // stable PREFIX up to the closing parenthesis, not the whole string: it
-    // must find the curve whichever kind of model the run used.
-    const curveIdx = html.indexOf("软件自身耗时（已去除模型");
+    // [SD-PERF-⑤] Q1 (2026-12-16): the label now reads 首对话整窗（含模型往返
+    // · mock 模型（打桩）） — the big number is the WHOLE WINDOW. The anchor is
+    // the stable PREFIX up to the model-kind suffix, so it finds the curve
+    // whichever kind of model the run used.
+    const curveIdx = html.indexOf("首对话整窗（含模型往返");
     assert.ok(curveIdx > 0, "the ⑤ metric curve must be rendered at all");
     const svgStart = html.indexOf("<svg", curveIdx);
     const svgEnd = html.indexOf("</svg>", svgStart);
     assert.ok(svgStart > 0 && svgEnd > svgStart, "the ⑤ metric curve carries a chart");
     const curve = html.slice(svgStart, svgEnd);
-    // What the curve plots is the APP'S OWN TIME: window 12.0s minus the model
-    // segment 1.0s = 11.0s. The legacy run's longest segment was 3.0s, so:
+    // What the curve plots is the WHOLE WINDOW: 12.0s (run-enqueue-enter →
+    // first-chat-run-end-mark). The legacy run's longest segment was 3.0s, so:
     //   - a 3.0s point would mean the old fallback came back (a segment drawn
     //     on this axis and read as the metric);
-    //   - a 12.0s point would mean the curve fell back to the WINDOW, which
-    //     includes the model's round trip and would be plotted under a label
-    //     that says 已去除模型 — the same "two quantities, one axis" error in
-    //     the other direction.
-    assert.ok(!/>3\.0s?</.test(curve), "no segment-length point is drawn on the app-time axis");
-    assert.ok(!/>12\.0s?</.test(curve), "the whole window is not drawn on an axis labelled 已去除模型");
-    assert.ok(/>11\.0s?</.test(curve), "the real app-own-time point is drawn");
+    //   - an 11.0s point would mean the curve fell back to the model-removed
+    //     first-chat-app row — a different quantity on the window axis.
+    assert.ok(!/>3\.0s?</.test(curve), "no segment-length point is drawn on the window axis");
+    assert.ok(!/>11\.0s?</.test(curve), "the model-removed app row is not drawn on the window axis");
+    assert.ok(/>12\.0s?</.test(curve), "the real whole-window point is drawn");
   } finally {
     rmSync(parent, { recursive: true, force: true });
   }
@@ -4220,21 +4217,22 @@ test("[SD-PERF-⑤b] a measured later chat renders its own ⑤b card: big number
     const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
     const card = laterCards(html)[0];
     assert.ok(card, "the ⑤b card renders");
-    // The big number is the SOFTWARE's own time (worst of the two chats), not
-    // the window and not a sum — and it wears the model-kind tag like ⑤ does.
-    assert.match(card, /<span class="span-label">软件自身耗时（后续对话）<\/span>\s*<span class="span-value">5\.0s<\/span>\s*<span class="model-kind kind-mock">mock 模型（打桩）<\/span>/,
-      "big number = later-chat-app 5000ms with a mock tag");
-    assert.match(card, /整窗 7\.0s − 模型段 2\.0s（1 次调用）= 5\.0s/,
-      "the split beside the number is the filed (worst) chat's");
-    assert.match(card, /共 2 条后续对话，取软件自身耗时最大的一条（3\.5s \/ 5\.0s）/,
-      "every window's app time is listed so the worst is seen next to the spread");
+    // [SD-PERF-⑤b] Q2 (2026-12-16): the big number is the WHOLE WINDOW of the
+    // worst later chat (later-chat-e2e 7000ms); later-chat-app (5000ms, model
+    // removed) is a separately labelled small metric — never the big number.
+    assert.match(card, /<span class="span-label">后续对话整窗（含模型往返）<\/span>\s*<span class="span-value">7\.0s<\/span>\s*<span class="model-kind kind-mock">mock 模型（打桩）<\/span>/,
+      "big number = later-chat-e2e 7000ms with a mock tag");
+    assert.match(card, /<p class="hint">小指标（另列，不混用）：<b>软件自身耗时（后续对话）<\/b> 5\.0s（已去除模型）= 整窗 7\.0s − 模型段 2\.0s（1 次调用）<\/p>/,
+      "the model-removed later-chat-app is a separately labelled small metric");
+    assert.match(card, /共 2 条后续对话，取软件自身耗时最大的一条（各条整窗：5\.0s \/ 7\.0s）/,
+      "every chat's window is listed so the worst is seen next to the spread");
     // ⑤ and ⑤b never mix rows.
     assert.ok(card.includes("later-chat-app") && card.includes("later-chat-e2e"), "⑤b carries both later-chat rows");
     assert.ok(!card.includes("first-chat-app") && !card.includes("first-chat-e2e"), "⑤b never carries a first-chat row");
     const five = firstCards(html)[0];
     assert.ok(five, "the ⑤ card still renders");
     assert.ok(!five.includes("later-chat-app") && !five.includes("later-chat-e2e"), "⑤ never carries a later-chat row");
-    assert.match(five, /<span class="span-value">11\.0s<\/span>/, "⑤'s big number is untouched by the later chat");
+    assert.match(five, /<span class="span-value">12\.0s<\/span>/, "⑤'s big number (whole window) is untouched by the later chat");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -4329,17 +4327,19 @@ test("[SD-PERF-⑤b] a product with no later-chat rows at all (pre-⑤b smoke) s
   }
 });
 
-test("[SD-PERF-⑤b] ⑤b's trend curve is later-chat-app alone, model-labelled, and ⑤'s curve never draws it", () => {
+test("[SD-PERF-⑤b] ⑤b's trend curve is the later-chat window (later-chat-e2e) alone, model-labelled, and ⑤'s curve never draws it", () => {
   const dir = tmp();
   try {
     writeFileSync(join(dir, "sessions.json"), JSON.stringify(SESSIONS_LATER));
     const res = runReport(dir);
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
     const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
-    assert.match(html, /指标曲线 · 软件自身耗时（后续对话 · 已去除模型 · mock 模型（打桩））/,
-      "⑤b's curve label names the later chat and the mock");
-    // ⑤'s curve stays ⑤'s: the app's own time of the FIRST chat, labelled so.
-    assert.match(html, /指标曲线 · 软件自身耗时（已去除模型 · mock 模型（打桩））/,
+    // [SD-PERF-⑤b] Q2 (2026-12-16): the big-number curve is the WHOLE WINDOW
+    // of the later chat (later-chat-e2e), labelled so and wearing the model kind.
+    assert.match(html, /指标曲线 · 后续对话整窗（含模型往返 · mock 模型（打桩））/,
+      "⑤b's curve label names the later-chat window and the mock");
+    // ⑤'s curve stays ⑤'s: the whole window of the FIRST chat, labelled so.
+    assert.match(html, /指标曲线 · 首对话整窗（含模型往返 · mock 模型（打桩））/,
       "⑤'s curve label is unchanged and does not say 后续对话");
   } finally {
     rmSync(dir, { recursive: true, force: true });

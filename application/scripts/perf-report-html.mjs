@@ -344,15 +344,21 @@ const COMPONENT_GLOSS = {
   "model-dispatch": "模型网关发出请求 → 首个阶段完成（嵌套在 first-byte 内）",
   "first-byte": "首个回答字节进入 → 该段完成（内含 model-dispatch）",
   "recording-done": "录制收尾（嵌套在首字节之后的 tail 内）",
-  "first-chat-e2e": "★ 整窗：run-enqueue-enter → run 终态标记 的墙钟跨度（非各段相加；含模型往返时间）",
-  "first-chat-app": "★ 大指标：整窗减去落在窗内的模型段 —— 软件自己花了多久（已去除模型）",
+  // [SD-PERF-⑤] Q1 (2026-12-16): the BIG number is the whole window
+  // (first-chat-e2e, run-enqueue-enter → first-chat-run-end-mark) — the user's
+  // own timing definition. first-chat-app is the model-removed small metric
+  // listed separately, never mixed with the big number.
+  "first-chat-e2e": "★ 大指标（整窗）：run-enqueue-enter → run 终态标记 的墙钟跨度（含模型往返；非各段相加）",
+  "first-chat-app": "小指标（已去除模型）：整窗减去落在窗内的模型段 —— 软件自己花了多久",
   // ⑤b (SD-PERF-⑤b). The LATER chats of one launch: the 2nd message onward on
   // the same session, after the first chat has finished. A reader with ⑤ and ⑤b
   // side by side must not read them as one thing measured twice — the first chat
   // pays the one-off costs (skills import, cold caches), a later chat does not.
   // A session with no second message reports both rows "not applicable".
-  "later-chat-e2e": "★ 整窗：后续对话（同一会话第 2 条起）run-enqueue-enter → run 终态标记 的墙钟跨度（含模型往返时间；多条取最差）",
-  "later-chat-app": "★ 大指标：后续对话整窗减去落在窗内的模型段 —— 软件自己花了多久（已去除模型；多条取最差）",
+  // [SD-PERF-⑤b] Q2 (2026-12-16): same rule as ⑤ — the BIG number is the whole
+  // window (later-chat-e2e); later-chat-app (model removed) is a small metric.
+  "later-chat-e2e": "★ 大指标（整窗）：后续对话（同一会话第 2 条起）run-enqueue-enter → run 终态标记 的墙钟跨度（含模型往返；多条取最差）",
+  "later-chat-app": "小指标（已去除模型）：后续对话整窗减去落在窗内的模型段 —— 软件自己花了多久（多条取最差）",
   // [SD-PERF] G1/G3 hyperbot rows. They only exist on a packaged Hyperbot
   // launch (a session with no hyperbot-* runtime evidence emits none of them),
   // so a reader sees them appear/disappear by backend, not by failure.
@@ -1329,8 +1335,8 @@ let laterRows = [];
       id: "first-chat", title: "⑤ 首对话", unit: "ms",
       rows: apiRows, judged: true,
       hint: acct
-        ? `${provenance}软件自身 ${fmtMs(acct.appMs)}（已去除模型）= 整窗 ${fmtMs(acct.windowMs)} − 模型段 ${fmtMs(acct.modelMs)}（${acct.modelCalls} 次调用）· 整窗 = 各部分之和 ${fmtMs(acct.sumMs)}（余量 ${acct.residualMs}ms，0 即对得上）· 8 段互相嵌套，不可相加 · 两轮判定按组件合并（差者胜出，另轮判定注于备注）`
-        : "api 域 10 组件（run-enqueue → first-chat-app）· 大数字取 first-chat-app（已去除模型）· 8 段互相嵌套，不可相加 · 两轮判定按组件合并（差者胜出，另轮判定注于备注）",
+        ? `${provenance}大数字（整窗） ${fmtMs(acct.windowMs)} = run-enqueue-enter → first-chat-run-end-mark · 小指标 软件自身 ${fmtMs(acct.appMs)}（已去除模型）= 整窗 ${fmtMs(acct.windowMs)} − 模型段 ${fmtMs(acct.modelMs)}（${acct.modelCalls} 次调用）· 整窗 = 各部分之和 ${fmtMs(acct.sumMs)}（余量 ${acct.residualMs}ms，0 即对得上）· 8 段互相嵌套，不可相加 · 两轮判定按组件合并（差者胜出，另轮判定注于备注）`
+        : "api 域 10 组件（run-enqueue → first-chat-app）· 大数字取 first-chat-e2e（整窗）· first-chat-app 另列小指标（已去除模型）· 8 段互相嵌套，不可相加 · 两轮判定按组件合并（差者胜出，另轮判定注于备注）",
       ...(acct ? { accounting: acct } : {}),
     });
   } else if (apiRows.length > 0) {
@@ -1356,11 +1362,12 @@ let laterRows = [];
 // 9-10ms warm), and the owner asked to see that difference as its own number
 // rather than infer it from ⑤.
 //
-// The big number is later-chat-app (the software's own time, model removed),
-// labelled with WHICH model — mock or real — for the same reason ⑤ is. When
-// several later chats were sent, the parser files the WORST one and lists
-// every window on the row (`chats`); the card shows that list so a reader can
-// see the spread, not just the worst.
+// [SD-PERF-⑤b] Q2 (2026-12-16): the big number is the WHOLE WINDOW
+// (later-chat-e2e) — same rule as ⑤ — described with the worst chat's window.
+// later-chat-app (model removed) is a small metric listed separately. When
+// several later chats were sent, the parser files the WORST one (largest app
+// time) and lists every window on the row (`chats`); the card shows that list
+// so a reader can see the spread, not just the worst.
 //
 // Not applicable (one message sent, or SD_SMOKE_NO_LATER_CHAT=1) is rendered
 // as NOT JUDGED with the reason verbatim — never green, never a zero.
@@ -1380,11 +1387,12 @@ let laterRows = [];
       : modelNames.map((n) => (/mock/i.test(n) ? `${n}（打桩 mock，非真实模型）` : `${n}（真实模型）`)).join("、");
     const chats = Array.isArray(laterApp?.chats) ? laterApp.chats : [];
     const spread = chats.length > 1
-      ? ` · 共 ${chats.length} 条后续对话，取软件自身耗时最大的一条（${chats.map((c) => (c.appMs === null ? "未量到" : fmtMs(c.appMs))).join(" / ")}）`
+      ? ` · 共 ${chats.length} 条后续对话，取软件自身耗时最大的一条（各条整窗：${chats.map((c) => (typeof c.windowMs === "number" ? fmtMs(c.windowMs) : "未量到")).join(" / ")}）`
       : "";
-    const hint = laterApp && typeof laterApp.durationMs === "number"
-      ? `后续对话（同一会话第 2 条起）· 模型 ${whichModel} · 软件自身 ${fmtMs(laterApp.durationMs)}（已去除模型）= 整窗 ${fmtMs(laterApp.windowMs ?? laterE2e?.durationMs)} − 模型段 ${fmtMs(laterApp.modelMs)}（${laterApp.modelCalls ?? 0} 次调用）${spread}`
-      : "后续对话（同一会话第 2 条起）· 两行：整窗 later-chat-e2e / 软件自身 later-chat-app（已去除模型）";
+    const e2eWin = laterE2e?.durationMs ?? laterApp?.windowMs;
+    const hint = laterE2e && typeof laterE2e.durationMs === "number"
+      ? `后续对话（同一会话第 2 条起）· 模型 ${whichModel} · 大数字（整窗） ${fmtMs(e2eWin)} = run-enqueue-enter → first-chat-run-end-mark · 小指标 软件自身 ${fmtMs(laterApp?.durationMs)}（已去除模型）= 整窗 ${fmtMs(laterApp?.windowMs ?? e2eWin)} − 模型段 ${fmtMs(laterApp?.modelMs)}（${laterApp?.modelCalls ?? 0} 次调用）${spread}`
+      : "后续对话（同一会话第 2 条起）· 两行：大数字 整窗 later-chat-e2e / 小指标 软件自身 later-chat-app（已去除模型）";
     groups.push({ id: "later-chat", title: "⑤b 后续对话", unit: "ms", rows: laterRows, judged: true, hint });
   } else if (laterNotApplicable) {
     groups.push({
@@ -1568,18 +1576,20 @@ function accountingHtml(acct, apiRows) {
   // whole-window number, and the two differ by more than 2x on the same machine.
   const splitHtml = acct.modelMs === null || acct.modelMs === undefined
     ? `<p class="acct-warn">本次<b>没有</b>落在窗口内的 <code>[model-sse-summary]</code> 记录，
-  ⑤ 的「软件自身耗时」<b>无法拆分</b>（门禁按 <code>no-model-record</code> 判失败，不会给出一个没量过的数）。</p>`
+  ⑤ 的「软件自身耗时」小指标<b>无法拆分</b>（门禁按 <code>no-model-record</code> 判失败，不会给出一个没量过的数）；大数字仍是整窗。</p>`
     : `<p class="acct-lead"><b>这次量的是</b>：${esc(whichChat)} · 模型 <b>${esc(whichModel)}</p>
-  <p class="acct-lead"><b>⑤ 大指标（已去除模型）</b>：整窗 <b>${fmtMs(acct.windowMs)}</b>
+  <p class="acct-lead"><b>⑤ 大指标（整窗，含模型往返）</b>：<b>${fmtMs(acct.windowMs)}</b>
+  （<code>run-enqueue-enter</code> → <code>first-chat-run-end-mark</code>）。</p>
+  <p class="acct-lead"><b>小指标（另列，不混用）软件自身耗时（已去除模型）</b>：整窗 <b>${fmtMs(acct.windowMs)}</b>
   减去落在窗内的模型段 <b>${fmtMs(acct.modelMs)}</b>（${acct.modelCalls} 次调用）
   = 软件自身 <b>${fmtMs(acct.appMs)}</b>。</p>
   <p class="acct-lead">模型段按 <code>requestId</code> 去重、裁到窗口内、按区间<b>并集</b>合并，
-  所以重试和重叠的请求不会被重复扣。整窗 <code>first-chat-e2e</code> 仍列在下方各行里，含模型往返时间。</p>
+  所以重试和重叠的请求不会被重复扣。整窗 <code>first-chat-e2e</code> 就是大数字本身，含模型往返时间。</p>
   <p class="acct-warn">冷热数据目录不是同一段耗时：冷目录（第 1 次）要首次装载技能（本机实测 2351~4960ms），
   热目录（后续）装载幂等（9~10ms）。所以同一台机器、同一个问题，首对话和后续对话的软件自身耗时可以差 4 倍——
   <b>不能拿首对话的数和后续对话的数直接比</b>。</p>`;
   return `<div class="acct">
-  <h4>大指标 <code>first-chat-app</code> 是怎么来的（已去除模型）</h4>
+  <h4>大指标 <code>first-chat-e2e</code>（整窗）与小指标 <code>first-chat-app</code>（已去除模型）是怎么来的</h4>
   ${splitHtml}
   <h4>整窗 <code>first-chat-e2e</code> 是怎么来的</h4>
   <p class="acct-lead">它<b>不是</b>下面各行相加，而是<b>一个墙钟跨度</b>：从 <code>run-enqueue-enter</code>（API 接受提问）
@@ -1721,17 +1731,17 @@ function cardSection(c) {
 </section>`;
   }
   if (c.id === "first-chat" && c.judged && c.accounting && c.accounting.complete) {
-    // [SD-PERF-⑤] The model kind leads the card, next to the big number.
-    //
-    // The owner read "first-chat-app 11.8s / first-chat-e2e 11.8s" and asked
-    // why removing the model changed nothing — the run used the smoke's mock
-    // (12ms round trip), and the only sentence saying so sat in a hint BELOW
-    // the table. 「需要写清楚是真实模型还是 mock，不然谁知道」: a ⑤ number
-    // cannot be compared to a hand timing without knowing which model answered,
-    // so the kind is stated where the number is, in the same span-headline
-    // shape the launch cards use for their hand-timed span.
+    // [SD-PERF-⑤] Q1 (2026-12-16): the big number is the WHOLE WINDOW
+    // (first-chat-e2e, run-enqueue-enter → first-chat-run-end-mark), the
+    // owner's own timing definition. first-chat-app (window − model segment)
+    // is a small metric listed beside it, labelled 已去除模型; the two are
+    // never mixed. The model kind still leads the card (the owner's rule
+    // 「需要写清楚是真实模型还是 mock，不然谁知道」), because a window timing
+    // without knowing which model answered cannot be compared to a hand timing.
     const a = c.accounting;
+    const e2eRow = c.rows.find((r) => r.component === "first-chat-e2e");
     const appRow = c.rows.find((r) => r.component === "first-chat-app");
+    const bigVal = typeof e2eRow?.durationMs === "number" ? e2eRow.durationMs : a.windowMs;
     const names = a.modelNames ?? [];
     const isMock = names.length > 0 && names.every((n) => /mock/i.test(n));
     const whichModel = names.length === 0
@@ -1742,13 +1752,14 @@ function cardSection(c) {
       : isMock
         ? `<span class="model-kind kind-mock">mock 模型（打桩）</span>`
         : `<span class="model-kind kind-real">真实模型</span>`;
-    const headline = typeof appRow?.durationMs === "number"
+    const headline = typeof bigVal === "number"
       ? `<div class="span-headline">
-  <span class="span-label">软件自身耗时</span>
-  <span class="span-value">${fmtMs(appRow.durationMs)}</span>
+  <span class="span-label">首对话整窗（含模型往返）</span>
+  <span class="span-value">${fmtMs(bigVal)}</span>
   ${kindTag}
-  <span class="span-what">${esc(whichModel)} · 整窗 ${fmtMs(a.windowMs)} − 模型段 ${fmtMs(a.modelMs)}（${a.modelCalls} 次调用）= ${fmtMs(a.appMs)}${isMock ? " —— mock 几乎不花时间，所以软件自身耗时与整窗接近；这个数不能和真实模型的手测整段直接比" : ""}</span>
-</div>`
+  <span class="span-what">${esc(whichModel)} · 整窗 = run-enqueue-enter → first-chat-run-end-mark${isMock ? " —— mock 几乎不花时间，所以整窗与软件自身耗时接近；这个数不能和真实模型的手测整段直接比" : ""}</span>
+</div>
+  <p class="hint">小指标（另列，不混用）：<b>软件自身耗时</b> ${fmtMs(a.appMs)}（已去除模型）= 整窗 ${fmtMs(a.windowMs)} − 模型段 ${fmtMs(a.modelMs)}（${a.modelCalls} 次调用）</p>`
       : "";
     const rowsHtml = c.rows.map((r) => rowHtml(r, c.unit)).join("");
     return `<section class="card">
@@ -1769,6 +1780,11 @@ function cardSection(c) {
     // with the split spelled out beside it. Several later chats → the list of
     // every window's app time, so the worst one the gate filed is seen next
     // to the spread it came from.
+    // [SD-PERF-⑤b] Q2 (2026-12-16): same rule as ⑤ — the big number is the
+    // WHOLE WINDOW of the worst later chat (later-chat-e2e, run-enqueue-enter
+    // → first-chat-run-end-mark), wearing the model-kind tag; later-chat-app
+    // (model removed) is a small metric listed beneath it, never mixed in.
+    const e2eRow = c.rows.find((r) => r.component === "later-chat-e2e");
     const appRow = c.rows.find((r) => r.component === "later-chat-app");
     const names = appRow?.modelNames ?? [];
     const isMock = names.length > 0 && names.every((n) => /mock/i.test(n));
@@ -1782,15 +1798,17 @@ function cardSection(c) {
         : `<span class="model-kind kind-real">真实模型</span>`;
     const chats = Array.isArray(appRow?.chats) ? appRow.chats : [];
     const spread = chats.length > 1
-      ? ` · 共 ${chats.length} 条后续对话，取软件自身耗时最大的一条（${chats.map((x) => (x.appMs === null ? "未量到" : fmtMs(x.appMs))).join(" / ")}）`
+      ? ` · 共 ${chats.length} 条后续对话，取软件自身耗时最大的一条（各条整窗：${chats.map((x) => (typeof x.windowMs === "number" ? fmtMs(x.windowMs) : "未量到")).join(" / ")}）`
       : "";
-    const headline = typeof appRow?.durationMs === "number"
+    const bigVal = typeof e2eRow?.durationMs === "number" ? e2eRow.durationMs : appRow?.windowMs;
+    const headline = typeof bigVal === "number"
       ? `<div class="span-headline">
-  <span class="span-label">软件自身耗时（后续对话）</span>
-  <span class="span-value">${fmtMs(appRow.durationMs)}</span>
+  <span class="span-label">后续对话整窗（含模型往返）</span>
+  <span class="span-value">${fmtMs(bigVal)}</span>
   ${kindTag}
-  <span class="span-what">${esc(whichModel)} · 整窗 ${fmtMs(appRow.windowMs ?? c.rows.find((r) => r.component === "later-chat-e2e")?.durationMs)} − 模型段 ${fmtMs(appRow.modelMs)}（${appRow.modelCalls ?? 0} 次调用）= ${fmtMs(appRow.durationMs)}${isMock ? " —— mock 几乎不花时间，所以软件自身耗时与整窗接近；这个数不能和真实模型的手测整段直接比" : ""}${esc(spread)}</span>
-</div>`
+  <span class="span-what">${esc(whichModel)} · 整窗 = run-enqueue-enter → first-chat-run-end-mark${isMock ? " —— mock 几乎不花时间，所以整窗与软件自身耗时接近；这个数不能和真实模型的手测整段直接比" : ""}${esc(spread)}</span>
+</div>
+  <p class="hint">小指标（另列，不混用）：<b>软件自身耗时（后续对话）</b> ${fmtMs(appRow?.durationMs)}（已去除模型）= 整窗 ${fmtMs(appRow?.windowMs ?? bigVal)} − 模型段 ${fmtMs(appRow?.modelMs)}（${appRow?.modelCalls ?? 0} 次调用）</p>`
       : "";
     const rowsHtml = c.rows.map((r) => rowHtml(r, c.unit)).join("");
     return `<section class="card">
@@ -2112,49 +2130,33 @@ function trendSectionHtml() {
       if (c.id === "first-chat") {
         return historyRuns.map((run) => {
           const apiRows = run.rows.filter((x) => CHAT_ONLY_COMPONENTS.includes(x.component));
-          // The metric-level series for ⑤ is the APP'S OWN TIME
-          // (first-chat-app), never a sum of the components and no longer the
-          // whole window. Summing was wrong twice over: the eight segments are
-          // nested (agent-build wraps the skills segments, first-byte contains
-          // model-dispatch) so it double-counted, and adding first-chat-e2e to
-          // that pile would count the whole window on top of its own parts.
-          // The window itself is dominated by the MODEL's round trip — across
-          // nine real windows on one machine its coefficient of variation was
-          // 40.6%, and removing the model segment brought it to 13.4% (cold) /
-          // 5.3% (warm) — so the series a reader watches must be the app's.
-          // first-chat-e2e stays in the rows below as the breakdown's outer
-          // frame, and the label says 已去除模型.
-          const appRow = mergeApiRow(apiRows.filter((x) => x.component === "first-chat-app"));
-          if (appRow && typeof appRow.durationMs === "number") {
-            return { component: "软件自身", durationMs: appRow.durationMs, budget: appRow.budget, verdict: appRow.verdict };
+          // [SD-PERF-⑤] Q1 (2026-12-16): the metric-level series for ⑤ is the
+          // WHOLE WINDOW (first-chat-e2e, run-enqueue-enter →
+          // first-chat-run-end-mark) — the user's own timing definition. Never
+          // a sum of the segments: they nest (agent-build wraps the skills
+          // segments, first-byte contains model-dispatch), so adding them
+          // double-counts the very window being plotted. first-chat-app (the
+          // model-removed small metric) stays in the rows below, listed apart;
+          // this curve never falls back to it — a run that did not measure the
+          // window is a gap, never a different quantity on this axis.
+          const e2eRow = mergeApiRow(apiRows.filter((x) => x.component === "first-chat-e2e"));
+          if (e2eRow && typeof e2eRow.durationMs === "number") {
+            return { component: "首对话整窗", durationMs: e2eRow.durationMs, budget: e2eRow.budget, verdict: e2eRow.verdict };
           }
-          // No app time measured (a run whose chat never terminated, a window
-          // with no model record so the split could not be made, or an older
-          // sessions.json with no first-chat-app row): emit NOTHING for this
-          // run rather than falling back to the window.
-          //
-          // This used to fall back to the longest single segment and still
-          // report it as `端到端`, on the theory that the caller would label it
-          // as a lower bound. No caller did: the card kept saying 端到端窗口实测
-          // while the point was one segment, so a 3.0s first-byte sat on a
-          // 12.0s window axis presented as one quantity — the same "two
-          // different things on one axis" error this PR fixes for ③. Falling
-          // back to first-chat-e2e here would be the same error in the other
-          // direction: a window that includes the model's time drawn on an
-          // axis labelled 已去除模型.
           return null;
         });
       }
       if (c.id === "later-chat") {
-        // [SD-PERF-⑤b] ⑤b's metric-level series is the app's own time of the
-        // LATER chat (later-chat-app), same rule as ⑤: never a sum, never the
-        // window. A run that sent no 2nd message carries skipped rows → no
-        // point (a gap), never a zero.
+        // [SD-PERF-⑤b] Q2 (2026-12-16): ⑤b's metric-level series is the WHOLE
+        // WINDOW of the worst later chat (later-chat-e2e), same rule as ⑤:
+        // never a sum, never the model-removed app row. A run that sent no
+        // 2nd message carries skipped rows → no point (a gap), never a zero.
         return historyRuns.map((run) => {
           const apiRows = run.rows.filter((x) => LATER_CHAT.includes(x.component));
-          const appRow = mergeApiRow(apiRows.filter((x) => x.component === "later-chat-app"));
-          if (appRow && typeof appRow.durationMs === "number") {
-            return { component: "软件自身", durationMs: appRow.durationMs, budget: appRow.budget, verdict: appRow.verdict, modelNames: appRow.modelNames };
+          const e2eRow = mergeApiRow(apiRows.filter((x) => x.component === "later-chat-e2e"));
+          if (e2eRow && typeof e2eRow.durationMs === "number") {
+            const appRow = apiRows.find((x) => x.component === "later-chat-app");
+            return { component: "后续对话整窗", durationMs: e2eRow.durationMs, budget: e2eRow.budget, verdict: e2eRow.verdict, modelNames: appRow?.modelNames };
           }
           return null;
         });
@@ -2191,14 +2193,14 @@ function trendSectionHtml() {
         const metricLabel = c.id === "size"
           ? "installer（包总大小）"
           : c.id === "install" ? `${c.rows[0]?.component ?? "install"}（总时长）`
-            : isWindow ? `软件自身耗时（已去除模型${chatModelKind}）`
-              : isLater ? `软件自身耗时（后续对话 · 已去除模型${chatModelKind}）`
+            : isWindow ? `首对话整窗（含模型往返${chatModelKind}）`
+              : isLater ? `后续对话整窗（含模型往返${chatModelKind}）`
                 : c.id === "session-first" ? "用户感知耗时（「正在准备工作环境」→「选择一个模型提供方」）"
                   : "用户感知耗时（「正在准备工作环境」→ 对话界面）";
         const semHint = isWindow
-          ? "点 = 软件自身耗时实测（整窗 − 模型段，已去除模型；非各段求和——八段互相嵌套，不可相加）· 点色 = 该轮最差判定 · 虚线 = 窗口预算"
+          ? "点 = 首对话整窗实测（run-enqueue-enter → first-chat-run-end-mark，含模型往返；非各段求和——八段互相嵌套，不可相加）· 点色 = 该轮最差判定 · 虚线 = 窗口预算 · 去模型的 first-chat-app 另列小指标"
           : isLater
-            ? "点 = 后续对话的软件自身耗时实测（整窗 − 模型段，已去除模型；同一会话第 2 条起）· 点色 = 该轮最差判定 · 多条后续对话取最差"
+            ? "点 = 后续对话整窗实测（run-enqueue-enter → first-chat-run-end-mark，含模型往返；同一会话第 2 条起）· 点色 = 该轮最差判定 · 多条后续对话取最差 · 去模型的 later-chat-app 另列小指标"
             : isLaunch
               ? "点 = 人工掐秒表量的那一段（单行实测，非各组件求和——组件互相重叠，相加会重复计算）· 点色 = 该行判定 · 虚线 = 该行预算 · 窗口内组件折叠在下方"
               : "点 = 主组件行 · 点色 = 当次判定 · 虚线 = 预算 · 组件明细折叠在下方";
