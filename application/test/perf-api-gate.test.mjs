@@ -1202,3 +1202,29 @@ test("⑤b (G12): the first ANSWERED window is ⑤ and is never double-counted a
     log2.cleanup();
   }
 });
+
+// [SD-PERF] G9: the api gate records which backend the artifact measured when
+// the smoke (or a direct caller) passes it — read from /health's
+// agentExecutor on Linux by perf-smoke-linux.sh. Absent either source the
+// field is null: never a guessed backend.
+test("G9: --agent-backend / SD_PERF_AGENT_BACKEND stamp agentBackend on the doc; absent leaves null", () => {
+  const log = tmpLog(COMPLETE);
+  try {
+    const viaFlag = run([...withModel(log), "--json", "--agent-backend", "HyperBot"]);
+    assert.equal(viaFlag.status, 0, `stdout: ${viaFlag.stdout}\nstderr: ${viaFlag.stderr}`);
+    assert.equal(JSON.parse(viaFlag.stdout).agentBackend, "hyperbot",
+      "the flag is trimmed + lowercased, matching the size doc's normalisation");
+
+    const viaEnv = run([...withModel(log), "--json"], { SD_PERF_AGENT_BACKEND: "jiuwenswarm" });
+    assert.equal(viaEnv.status, 0, `stdout: ${viaEnv.stdout}\nstderr: ${viaEnv.stderr}`);
+    assert.equal(JSON.parse(viaEnv.stdout).agentBackend, "jiuwenswarm",
+      "the env fallback covers a direct gate invocation without the smoke");
+
+    const bare = run([...withModel(log), "--json"]);
+    assert.equal(bare.status, 0, `stdout: ${bare.stdout}\nstderr: ${bare.stderr}`);
+    assert.equal(JSON.parse(bare.stdout).agentBackend, null,
+      "nothing recorded ⇒ null, never a guessed backend");
+  } finally {
+    log.cleanup();
+  }
+});

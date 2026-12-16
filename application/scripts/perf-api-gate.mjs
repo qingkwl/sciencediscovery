@@ -21,11 +21,12 @@
 //   duplicated here; see `judgeRows` for the one deliberate difference.
 //
 // Usage:
-//   node application/scripts/perf-api-gate.mjs <api.log> [--model-log <serve.log>] [--json] [--hang-only]
+//   node application/scripts/perf-api-gate.mjs <api.log> [--model-log <serve.log>] [--agent-backend <hyperbot|jiuwenswarm>] [--json] [--hang-only]
 //
 // Env:
 //   SD_PERF_MACHINE   machine tag (default "unknown")
 //   SD_PERF_JSON_DIR  write perf-5-first-chat-linux.json here (best-effort)
+//   SD_PERF_AGENT_BACKEND  --agent-backend fallback (the smoke passes the flag)
 //
 // Exit:
 //   0  judged, no hang, no misordered pair, and every window reconciles
@@ -57,7 +58,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const OUT_FILE = "perf-5-first-chat-linux.json";
 
 function usage() {
-  console.log("usage: node scripts/perf-api-gate.mjs <api.log> [--model-log <serve.log>] [--json] [--hang-only]");
+  console.log("usage: node scripts/perf-api-gate.mjs <api.log> [--model-log <serve.log>] [--agent-backend <hyperbot|jiuwenswarm>] [--json] [--hang-only]");
 }
 
 function failUsage(msg) {
@@ -76,6 +77,7 @@ const jsonOut = argv.includes("--json");
 const hangOnly = argv.includes("--hang-only");
 const positional = [];
 let modelLogPath = null;
+let agentBackendArg = null;
 for (let i = 0; i < argv.length; i += 1) {
   const arg = argv[i];
   if (arg === "--model-log") {
@@ -85,9 +87,25 @@ for (let i = 0; i < argv.length; i += 1) {
     i += 1;
     continue;
   }
+  // [SD-PERF] G9: the backend the artifact measured, passed by
+  // perf-smoke-linux.sh after reading /health's agentExecutor. Recorded on
+  // the doc so the report names hyperbot vs jiuwenswarm even without a size
+  // doc; the env fallback SD_PERF_AGENT_BACKEND keeps a direct invocation
+  // (CI / a manual gate run) able to say the same thing.
+  if (arg === "--agent-backend") {
+    const value = argv[i + 1];
+    if (!value || value.startsWith("--")) failUsage("--agent-backend needs a value");
+    agentBackendArg = value;
+    i += 1;
+    continue;
+  }
   if (arg.startsWith("--")) continue;
   positional.push(arg);
 }
+const rawAgentBackend = agentBackendArg ?? process.env.SD_PERF_AGENT_BACKEND ?? null;
+const agentBackend = typeof rawAgentBackend === "string" && rawAgentBackend.trim()
+  ? rawAgentBackend.trim().toLowerCase()
+  : null;
 const logPath = positional[0];
 if (!logPath) failUsage("missing <api.log> path");
 
@@ -503,6 +521,9 @@ const doc = {
   machine: process.env.SD_PERF_MACHINE || "unknown",
   generatedAt: new Date().toISOString(),
   log: logPath,
+  // [SD-PERF] G9: which backend this artifact measured (hyperbot /
+  // jiuwenswarm), null when neither the flag nor the env said.
+  agentBackend,
   // [SD-PERF-⑤] Which file the model records came from. A reader of an artifact
   // needs to know whether ⑤ was measurable at all, and "null" is the honest
   // answer when the collector did not feed one.

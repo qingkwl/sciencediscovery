@@ -4613,3 +4613,69 @@ test("G7: the current-test table carries 起止打点 (real event pair) and 备�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// [SD-PERF] G9: the three-end alignment's report side — the backend sources
+// now include the mac smoke hand-off (same keys as win) and the Linux api
+// gate's perf-5 doc (agentBackend from /health agentExecutor), and the fixture
+// vocabulary is shared by all three platforms.
+test("G9: mac smoke hand-off and Linux api-gate doc both feed the backend badge, with source labels", () => {
+  // mac: hand-off only (no size doc) — smoke 交接 source.
+  {
+    const dir = tmp();
+    try {
+      writeFileSync(join(dir, "perf-6-residue-scan-targets-mac.json"), JSON.stringify({
+        machine: "macos-15-arm64", generatedAt: "t", kind: "residue-scan-targets",
+        appCopy: "/tmp/a", dataDir: "/tmp/d", smokeDir: "/tmp/s",
+        agentBackend: "hyperbot", fixture: "bundled-runtime",
+      }));
+      const res = runReport(dir);
+      assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+      const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
+      assert.match(html, /<h1>[\s\S]*?<span class="be-badge">后端 hyperbot · fixture bundled-runtime<\/span>/,
+        "mac hand-off carries the same agentBackend + fixture keys as win");
+      assert.match(html, /本次测量的后端（smoke 交接）/, "the source attribute names the smoke hand-off");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  // Linux: api-gate perf-5 doc only (extract-only gate's size doc has null) —
+  // the gate's agentBackend is the third source, labelled /health.
+  {
+    const dir = tmp();
+    try {
+      writeFileSync(join(dir, "perf-5-first-chat-linux.json"), JSON.stringify({
+        machine: "linux-x64", generatedAt: "t", kind: "first-chat", agentBackend: "hyperbot",
+        sessions: [{ kind: "first", rows: [{ component: "first-chat-e2e", durationMs: 4000, verdict: "ok", sessionKind: "first" }] }],
+        exitCode: 0,
+      }));
+      const res = runReport(dir);
+      assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+      const html = readFileSync(join(dir, "win安装包性能报告.html"), "utf8");
+      assert.match(html, /<h1>[\s\S]*?<span class="be-badge">后端 hyperbot<\/span>/,
+        "the Linux api-gate doc names the backend when no size/hand-off doc does");
+      assert.match(html, /本次测量的后端（api gate（\/health））/, "the source label names the api gate /health read");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("G9: mac smoke reads agentBackend from version.json, derives the fixture, and writes both on the hand-off", () => {
+  const mac = readFileSync(join(here, "scripts", "perf-smoke-mac.sh"), "utf8");
+  assert.ok(mac.includes("Contents/Resources/version.json"), "the mac manifest path is version.json under Contents/Resources");
+  assert.ok(/AGENT_BACKEND="\$\(\/usr\/bin\/python3/.test(mac), "mac reads agentBackend from the manifest via python3 (no jq on runners)");
+  assert.ok(mac.includes('HYPERBOT_FIXTURE="bundled-runtime"'), "a hyperbot package shipping the bundled runtime records fixture bundled-runtime");
+  assert.ok(/\{"appCopy":"%s","dataDir":"%s","smokeDir":"%s","agentBackend":%s,"fixture":"%s"\}/.test(mac),
+    "the mac scan-targets hand-off carries agentBackend + fixture (win G7 key parity)");
+  assert.ok(mac.includes('AGENT_BACKEND_JSON="null"'), "a manifest without agentBackend writes JSON null, never a guessed string");
+});
+
+test("G9: linux smoke reads the backend from /health agentExecutor and passes it to the api gate", () => {
+  const linux = readFileSync(join(here, "scripts", "perf-smoke-linux.sh"), "utf8");
+  assert.ok(linux.includes('"$API_ORIGIN/health"') && linux.includes("agentExecutor"),
+    "the smoke queries the authorized /health detail and reads agentExecutor");
+  assert.ok(/BACKEND_ARGS=\(--agent-backend "\$AGENT_BACKEND"\)/.test(linux),
+    "the backend is passed to perf-api-gate.mjs as --agent-backend");
+  assert.ok(/perf-api-gate\.mjs" "\$API_LOG"[\s\S]{0,200}BACKEND_ARGS/.test(linux),
+    "the gate invocation forwards BACKEND_ARGS");
+});

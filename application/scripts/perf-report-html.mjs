@@ -1437,13 +1437,14 @@ const machine = sizeDoc?.machine || installDoc?.machine || sessionsDoc?.machine 
 //
 // Sources, most authoritative first:
 //   - agentBackend: size doc (perf-1 carries manifest.agentBackend), then the
-//     smoke's scan-targets hand-off (perf-smoke-win writes it);
-//   - inference when neither is present: any hyperbot-* row ⇒ hyperbot, any
+//     smoke's scan-targets hand-off (perf-smoke-win/linux/mac writes it), then
+//     the api gate's perf-5 doc (Linux /health agentExecutor, G9);
+//   - inference when none is present: any hyperbot-* row ⇒ hyperbot, any
 //     jiuwenswarm-only row (jw-ready / skills-list) ⇒ jiuwenswarm, else null.
 // fixture: the smoke's hand-off value (bundled-runtime / stub / external /
-// none); absent for a dir produced without the win smoke.
+// none); absent for a dir produced without a smoke hand-off.
 const backendInfo = (() => {
-  const raw = sizeDoc?.agentBackend ?? smokePaths?.agentBackend ?? null;
+  const raw = sizeDoc?.agentBackend ?? smokePaths?.agentBackend ?? sessionsDoc?.agentBackend ?? null;
   let backend = typeof raw === "string" && raw.trim() ? raw.trim().toLowerCase() : null;
   if (!backend) {
     const comps = cards.flatMap((g) => g.rows ?? []).map((r) => r.component);
@@ -1459,7 +1460,8 @@ const backendInfo = (() => {
 const backendLabel = backendInfo.backend ?? "未知";
 const backendSource = sizeDoc?.agentBackend ? "version.json agentBackend"
   : smokePaths?.agentBackend ? "smoke 交接"
-    : backendInfo.backend ? "按组件行推断" : "未记录";
+    : sessionsDoc?.agentBackend ? "api gate（/health）"
+      : backendInfo.backend ? "按组件行推断" : "未记录";
 const backendBadgeHtml = () =>
   `<span class="be-tag" title="本次测量的后端（${esc(backendSource)}）">后端 <b>${esc(backendLabel)}</b>${backendInfo.fixture ? ` · fixture <b>${esc(backendInfo.fixture)}</b>` : ""}</span>`;
 // Per-card compact badge (the card header sits next to a verdict badge; the
