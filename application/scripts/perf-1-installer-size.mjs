@@ -238,12 +238,23 @@ const code = summary.hang > 0 ? 1 : !payloadJudged ? 3 : 0;
 // --- report --------------------------------------------------------------------
 // The D3 JSON document is built once; --json prints it, SD_PERF_JSON_DIR
 // files it (both are optional and independent).
+// [SD-PERF] G7: the backend the package was assembled with. assemble-backend
+// writes it into version.json (`agentBackend: "hyperbot" | "jiuwenswarm"`,
+// assemble-backend.mjs:86/2062); the report keys its backend badge off this
+// field, so the doc must carry it. Falls back to the build-time env var for a
+// manifest that predates the field, and stays null when neither says (an empty
+// or blank value is \"not recorded\", never a backend called \"\").
+const agentBackendRaw = manifest.agentBackend ?? process.env.SD_PACKAGE_BACKEND;
+const agentBackend = typeof agentBackendRaw === "string" && agentBackendRaw.trim()
+  ? agentBackendRaw.trim().toLowerCase()
+  : null;
 const doc = {
   machine: process.env.SD_PERF_MACHINE || "unknown",
   generatedAt: new Date().toISOString(),
   kind: "size",
   installer: { path: installerPath, mb: installerMB },
   platform,
+  agentBackend,
   rows,
   summary,
   exitCode: code,

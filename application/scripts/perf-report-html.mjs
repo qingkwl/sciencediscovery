@@ -416,6 +416,17 @@ const FIRST_CHAT_NESTED_GLOSS = {
   "recording-done": "已含在 tail 内，不参与求和",
 };
 
+// [SD-PERF] G7: the Hyperbot-only guard rows added by this plan (G1/G3/G10).
+// They exist only on a packaged Hyperbot launch; the report marks them with a
+// purple dot + 新增 so a reader can tell which lines the plan introduced from
+// the long-standing ones.
+const HYPERBOT_NEW_COMPONENTS = new Set(["hyperbot", "hyperbot-ready", "hyperbot-submit", "hyperbot-dispatch"]);
+function newTagOf(component) {
+  return HYPERBOT_NEW_COMPONENTS.has(component)
+    ? `<span class="newdot" aria-hidden="true"></span><span class="new-tag">新增</span> `
+    : "";
+}
+
 function rowHtml(r, unit = "ms") {
   const val = unit === "MB" ? fmtMB(r.durationMs) : fmtMs(r.durationMs);
   const note = r.note || r.missing || (r.blockedBy ? `blocked by ${r.blockedBy}` : "");
@@ -426,7 +437,7 @@ function rowHtml(r, unit = "ms") {
   // exactly as it was — existing row-shape assertions match `<td>name</td>`.
   const gloss = COMPONENT_GLOSS[r.component];
   return `<tr>
-  <td>${esc(r.component)}${gloss ? `<div class="row-gloss">${esc(gloss)}</div>` : ""}</td>
+  <td>${newTagOf(r.component)}${esc(r.component)}${gloss ? `<div class="row-gloss">${esc(gloss)}</div>` : ""}</td>
   <td>${val}</td>
   <td>${esc(r.budget ?? "—")}</td>
   <td>${verdictBadge(r.verdict)}</td>
@@ -1348,6 +1359,43 @@ const cards = groups.map((g) => ({
 const generatedAt = new Date().toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
 const machine = sizeDoc?.machine || installDoc?.machine || sessionsDoc?.machine || uninstallDoc?.machine || "unknown";
 
+// [SD-PERF] G7: which backend this run measured, and which Hyperbot fixture
+// answered it. Both are facts the report must state so a reader can tell a
+// Hyperbot run from a JiuwenSwarm run, and a bundled-runtime measurement from
+// one backed by the mock stub (the two answer with different model latency and
+// must not be read as the same number).
+//
+// Sources, most authoritative first:
+//   - agentBackend: size doc (perf-1 carries manifest.agentBackend), then the
+//     smoke's scan-targets hand-off (perf-smoke-win writes it);
+//   - inference when neither is present: any hyperbot-* row ⇒ hyperbot, any
+//     jiuwenswarm-only row (jw-ready / skills-list) ⇒ jiuwenswarm, else null.
+// fixture: the smoke's hand-off value (bundled-runtime / stub / external /
+// none); absent for a dir produced without the win smoke.
+const backendInfo = (() => {
+  const raw = sizeDoc?.agentBackend ?? smokePaths?.agentBackend ?? null;
+  let backend = typeof raw === "string" && raw.trim() ? raw.trim().toLowerCase() : null;
+  if (!backend) {
+    const comps = cards.flatMap((g) => g.rows ?? []).map((r) => r.component);
+    if (comps.some((c) => typeof c === "string" && c.startsWith("hyperbot"))) backend = "hyperbot";
+    else if (comps.some((c) => c === "jw-ready" || c === "skills-list" || c === "skills-import")) backend = "jiuwenswarm";
+  }
+  const fxRaw = smokePaths?.fixture;
+  const fixture = typeof fxRaw === "string" && fxRaw.trim() ? fxRaw.trim() : null;
+  return { backend, fixture };
+})();
+// A reader-facing label; null renders as 未知 so a legacy artifact is never
+// silently stamped with a backend it did not record.
+const backendLabel = backendInfo.backend ?? "未知";
+const backendSource = sizeDoc?.agentBackend ? "version.json agentBackend"
+  : smokePaths?.agentBackend ? "smoke 交接"
+    : backendInfo.backend ? "按组件行推断" : "未记录";
+const backendBadgeHtml = () =>
+  `<span class="be-tag" title="本次测量的后端（${esc(backendSource)}）">后端 <b>${esc(backendLabel)}</b>${backendInfo.fixture ? ` · fixture <b>${esc(backendInfo.fixture)}</b>` : ""}</span>`;
+// Per-card compact badge (the card header sits next to a verdict badge; the
+// fixture detail stays in the page header / overall bar, not repeated 6 times).
+const cardBackendTag = `<span class="be-tag">后端 ${esc(backendLabel)}</span>`;
+
 // F19: the headline derives from the SIX GROUPS, not just the counters — a
 // run that measured everything and found nothing says 全部通过; anything
 // unmeasured (missing file, corrupt json, absent session kind) says
@@ -1551,7 +1599,7 @@ function cardSection(c) {
   if (c.id.startsWith("session-")) {
     if (c.rows.length === 0) {
       return `<section class="card">
-  <header><span class="title">${esc(c.title)}</span>${verdictBadge(c.judged ? c.worst : "not-judged")}</header>
+  <header><span class="title">${esc(c.title)}</span>${verdictBadge(c.judged ? c.worst : "not-judged")}${cardBackendTag}</header>
   ${derive}
   <p class="hint">${esc(c.reason || c.hint || "未运行")}</p>
 </section>`;
@@ -1574,7 +1622,7 @@ function cardSection(c) {
       ? `<p class="hint">${esc(c.otherNote)}</p>`
       : "";
     return `<section class="card">
-  <header><span class="title">${esc(c.title)}</span>${verdictBadge(c.worst)}</header>
+  <header><span class="title">${esc(c.title)}</span>${verdictBadge(c.worst)}${cardBackendTag}</header>
   ${derive}
   ${headline}
   ${otherRoundLine}
@@ -1589,7 +1637,7 @@ function cardSection(c) {
   }
   if (!c.judged && c.rows.length === 0) {
     return `<section class="card">
-  <header><span class="title">${esc(c.title)}</span>${verdictBadge(c.notApplicable ? "notApplicable" : "not-judged")}</header>
+  <header><span class="title">${esc(c.title)}</span>${verdictBadge(c.notApplicable ? "notApplicable" : "not-judged")}${cardBackendTag}</header>
   ${derive}
   <p class="hint">${esc(c.reason || "未运行")}</p>
 </section>`;
@@ -1601,7 +1649,7 @@ function cardSection(c) {
     // instead: its rows are skipped too, but the word must say why.
     const rowsHtml = c.rows.map((r) => rowHtml(r, c.unit)).join("");
     return `<section class="card">
-  <header><span class="title">${esc(c.title)}</span>${verdictBadge(c.notApplicable ? "notApplicable" : worstRowVerdict(c.rows))}</header>
+  <header><span class="title">${esc(c.title)}</span>${verdictBadge(c.notApplicable ? "notApplicable" : worstRowVerdict(c.rows))}${cardBackendTag}</header>
   ${derive}
   <p class="hint">${esc(c.reason || "未运行")}</p>
   <table>
@@ -1642,7 +1690,7 @@ function cardSection(c) {
       : "";
     const rowsHtml = c.rows.map((r) => rowHtml(r, c.unit)).join("");
     return `<section class="card">
-  <header><span class="title">${esc(c.title)}</span>${verdictBadge(c.worst)}</header>
+  <header><span class="title">${esc(c.title)}</span>${verdictBadge(c.worst)}${cardBackendTag}</header>
   ${derive}
   ${headline}
   <p class="hint">${esc(c.hint || "")}</p>
@@ -1684,7 +1732,7 @@ function cardSection(c) {
       : "";
     const rowsHtml = c.rows.map((r) => rowHtml(r, c.unit)).join("");
     return `<section class="card">
-  <header><span class="title">${esc(c.title)}</span>${verdictBadge(c.worst)}</header>
+  <header><span class="title">${esc(c.title)}</span>${verdictBadge(c.worst)}${cardBackendTag}</header>
   ${derive}
   ${headline || `<p class="hint">${esc(c.hint || "")}</p>`}
   <table>
@@ -1695,7 +1743,7 @@ function cardSection(c) {
   }
   const rowsHtml = c.rows.map((r) => rowHtml(r, c.unit)).join("");
   return `<section class="card">
-  <header><span class="title">${esc(c.title)}</span>${verdictBadge(c.worst)}</header>
+  <header><span class="title">${esc(c.title)}</span>${verdictBadge(c.worst)}${cardBackendTag}</header>
   ${derive}
   <p class="hint">${esc(c.hint || "")}</p>
   <table>
@@ -1824,7 +1872,7 @@ function trendSectionHtml() {
               : "skipped（无对话豁免 · 未发送对话，此段未计时）")
             : (r.note || "未测量");
           body.push(`<tr class="trend-row skipped-row">
-  <td>${esc(r.component)}</td>
+  <td>${newTagOf(r.component)}${esc(r.component)}</td>
   <td><span class="skip-note">${esc(skippedNote)}</span></td>
   <td class="num">—</td>
   <td class="num">—</td>
@@ -1901,7 +1949,7 @@ function trendSectionHtml() {
       // (single-row ① ② cards) must not carry a data-t, or the report ships a
       // hover cursor and an expander that opens nothing.
       body.push(`<tr class="trend-row"${big ? ` data-t="${seq}-${ri}"` : ""}>
-  <td>${esc(r.component)}${measuredModelCall}</td>
+  <td>${newTagOf(r.component)}${esc(r.component)}${measuredModelCall}</td>
   <td>${svg || "—"}${big ? `<button type="button" class="chev row-chev" aria-expanded="false" aria-controls="d-${seq}-${ri}" aria-label="展开 ${esc(r.component)} 曲线">▸</button>` : ""}</td>
   <td class="num">${esc(val)}</td>
   <td class="num">${delta || "—"}</td>
@@ -2124,7 +2172,7 @@ function trendSectionHtml() {
   </details>`
       : "";
     parts.push(`<details class="card trend" open>
-  <summary><span class="title">${esc(c.title)} · ${headerLabel}</span>${verdictBadge(c.worst)}<span class="chev" aria-hidden="true">▾</span></summary>
+  <summary><span class="title">${esc(c.title)} · ${headerLabel}</span>${verdictBadge(c.worst)}${cardBackendTag}<span class="chev" aria-hidden="true">▾</span></summary>
   ${chatExemptHtml}
   ${passFailHtml}
   ${metricCurveHtml}
@@ -2194,6 +2242,19 @@ const html = `<!DOCTYPE html>
   .overall .dot { width: 12px; height: 12px; border-radius: 50%; background: ${overallColor}; }
   .overall .label { font-weight: 600; color: ${overallColor}; }
   .overall .meta { margin-left: auto; color: #64748b; font-size: 13px; }
+  /* [SD-PERF] G7 backend badge: the header pill says which backend this run
+     measured; the .be-tag is its smaller per-card copy. Purple = "new in this
+     plan" (Hyperbot-only rows), the same hue as the row dot .newdot. */
+  .be-badge { display: inline-block; vertical-align: 3px; margin-left: 8px; padding: 1px 9px;
+              border-radius: 999px; font-size: 12px; font-weight: 500; white-space: nowrap;
+              color: #5b21b6; background: #f5f3ff; border: 1px solid #c4b5fd; }
+  .be-tag { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px;
+            font-weight: 500; white-space: nowrap; color: #5b21b6; background: #f5f3ff;
+            border: 1px solid #ddd6fe; }
+  .be-tag b { font-weight: 600; }
+  .newdot { display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+            background: #7c3aed; margin-right: 4px; vertical-align: 1px; }
+  .new-tag { color: #7c3aed; font-size: 11px; font-weight: 600; margin-right: 3px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(480px, 1fr)); gap: 16px; }
   @media (max-width: 1000px) { .grid { grid-template-columns: 1fr; } }
   .card {
@@ -2386,12 +2447,13 @@ const html = `<!DOCTYPE html>
 </head>
 <body>
 <div class="wrap">
-  <h1>ScienceDiscovery 桌面端性能六指标报告</h1>
-  <p class="sub">机器 ${esc(machine)} · 生成于 ${esc(generatedAt)} · 报告目录 ${esc(jsonDir)}</p>
+  <h1>ScienceDiscovery 桌面端性能六指标报告 <span class="be-badge">后端 ${esc(backendLabel)}${backendInfo.fixture ? ` · fixture ${esc(backendInfo.fixture)}` : ""}</span></h1>
+  <p class="sub">机器 ${esc(machine)} · 生成于 ${esc(generatedAt)} · 报告目录 ${esc(jsonDir)}${backendInfo.backend ? ` · 后端 ${esc(backendLabel)}（${esc(backendSource)}）` : ""}${backendInfo.fixture ? ` · fixture ${esc(backendInfo.fixture)}` : ""}</p>
 
   <div class="overall">
     <span class="dot"></span>
     <span class="label">${esc(overallLabel)}</span>
+    <span class="be-tag" title="本次测量的后端（${esc(backendSource)}）">后端 <b>${esc(backendLabel)}</b>${backendInfo.fixture ? ` · fixture <b>${esc(backendInfo.fixture)}</b>` : ""}</span>
     <span class="meta">${esc(overallMeta)}</span>
   </div>
 ${firstChatModelNote ? `  <p class="model-note">⑤ 首对话本次使用 <b>${esc(firstChatModelNote)}</b></p>` : ""}

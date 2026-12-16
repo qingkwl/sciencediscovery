@@ -260,3 +260,40 @@ test("G10: piecesMB.hyperbot is an observation row, never a verdict and never a 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// [SD-PERF] G7 (2026-12-16): the size doc carries the backend the package was
+// assembled with (version.json agentBackend, written by assemble-backend), so
+// the report can show which backend a run measured. Sources, in order:
+// manifest.agentBackend -> SD_PACKAGE_BACKEND env -> null (never a guess).
+test("G7: the size doc records agentBackend from the manifest, falls back to SD_PACKAGE_BACKEND, else null", () => {
+  const dir = tmp();
+  try {
+    const installer = join(dir, "setup.exe");
+    writeFileSync(installer, Buffer.alloc(587 * 1024 * 1024));
+    const manifest = join(dir, "version.json");
+
+    // 1. manifest.agentBackend wins (assemble-backend stamps it into version.json).
+    writeFileSync(manifest, JSON.stringify({ ...MANIFEST_OK, platform: "win32-x64", agentBackend: "hyperbot" }));
+    const res = runGate(installer, manifest);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    assert.equal(JSON.parse(res.stdout).agentBackend, "hyperbot",
+      "the size doc records the manifest's agentBackend");
+
+    // 2. A pre-G7 manifest (no agentBackend key) with the build-time env var
+    //    set records the env value.
+    writeFileSync(manifest, JSON.stringify({ platform: "win32-x64", piecesMB: MANIFEST_OK.piecesMB }));
+    const res2 = runGate(installer, manifest, { SD_PACKAGE_BACKEND: "hyperbot" });
+    assert.equal(res2.status, 0, `stderr: ${res2.stderr}`);
+    assert.equal(JSON.parse(res2.stdout).agentBackend, "hyperbot",
+      "SD_PACKAGE_BACKEND is the fallback when the manifest predates the field");
+
+    // 3. No manifest field + an empty/blank env var: null — an empty string is
+    //    "not recorded", never a backend called "".
+    const res3 = runGate(installer, manifest, { SD_PACKAGE_BACKEND: "" });
+    assert.equal(res3.status, 0, `stderr: ${res3.stderr}`);
+    assert.equal(JSON.parse(res3.stdout).agentBackend, null,
+      "a manifest without the field and an unset env var records null, never a guessed backend");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

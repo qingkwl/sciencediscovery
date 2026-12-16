@@ -1866,6 +1866,17 @@ test("win smoke: perf-smoke-win.ps1 keeps the mac smoke's rails and chat chain (
   assert.ok(ps1.includes("SCIENCE_AGENT_HYPERBOT_MODEL"), "win hyperbot: fixed-route MODEL matches the smoke mock model id");
   assert.ok(/Preserve-Evidence/.test(ps1) && ps1.includes("first-chat-sse.log"), "win evidence: Preserve-Evidence copies first-chat-sse.log out of the throwaway dir");
   assert.ok(/try \{ Preserve-Evidence \} catch/.test(ps1), "win evidence: Die calls Preserve-Evidence before exit");
+
+  // [SD-PERF] G7: the smoke records which backend the package carries and which
+  // Hyperbot fixture answered the run, and rides both on the scan-targets
+  // hand-off the report already reads — so a stub-backed measurement is never
+  // read as a bundled-runtime one.
+  assert.ok(/function Read-AgentBackend/.test(ps1), "G7: Read-AgentBackend reads resources\\version.json agentBackend");
+  assert.ok(ps1.includes("$script:HyperbotFixture = \"stub\""), "G7: the mock stub branch records fixture=stub");
+  assert.ok(ps1.includes("$script:HyperbotFixture = \"bundled-runtime\""), "G7: the bundled runtime branch records fixture=bundled-runtime");
+  assert.ok(ps1.includes("$script:HyperbotFixture = \"external\""), "G7: an external Hyperbot URL records fixture=external");
+  assert.ok(/agentBackend\s*=\s*\$\(if \(\$script:AgentBackend\)/.test(ps1) && /fixture\s*=\s*\$script:HyperbotFixture/.test(ps1),
+    "G7: the scan-targets hand-off carries agentBackend + fixture keys");
 });
 
 // --- round 2 settles too (F57). The warm session emits its own AGENT-READY
@@ -4329,6 +4340,156 @@ test("[SD-PERF-⑤b] ⑤b's trend curve is later-chat-app alone, model-labelled,
     // ⑤'s curve stays ⑤'s: the app's own time of the FIRST chat, labelled so.
     assert.match(html, /指标曲线 · 软件自身耗时（已去除模型 · mock 模型（打桩））/,
       "⑤'s curve label is unchanged and does not say 后续对话");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- [SD-PERF] G7: backend + fixture dimension --------------------------------------
+// The report must state WHICH backend this run measured and (for a Hyperbot run)
+// which fixture answered, so a JiuwenSwarm artifact is never read as Hyperbot and
+// a stub-backed chat timing is never compared with a bundled-runtime one. These
+// pin the two sources (size doc agentBackend, win smoke's scan-targets hand-off)
+// and the inference fallback for older artifacts, plus the 「新增」 marker on the
+// Hyperbot-only guard rows this plan introduced.
+
+test("G7: size doc agentBackend + smoke hand-off fixture surface in the page header and overall bar", () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, "perf-1-installer-size-win.json"), JSON.stringify({
+      ...SIZE_OK,
+      machine: "ci-test",
+      agentBackend: "hyperbot",
+      rows: [{ component: "installer", durationMs: 587, verdict: "ok", budget: 830, sessionKind: "size" }],
+    }));
+    writeFileSync(join(dir, "perf-6-residue-scan-targets-win.json"), JSON.stringify({
+      machine: "ci-test", generatedAt: "t", kind: "residue-scan-targets",
+      appCopy: "C:\\tmp\\a", dataDir: "C:\\tmp\\d", smokeDir: "C:\\tmp\\s",
+      agentBackend: "hyperbot", fixture: "stub",
+    }));
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const h1 = /<h1>([\s\S]*?)<\/h1>/.exec(html)?.[1] ?? "";
+    assert.match(h1, /<span class="be-badge">后端 hyperbot · fixture stub<\/span>/,
+      "the H1 badge names backend + fixture");
+    assert.match(html, /<div class="overall">[\s\S]*?<span class="be-tag" title="本次测量的后端（version\.json agentBackend）">后端 <b>hyperbot<\/b> · fixture <b>stub<\/b><\/span>/,
+      "the overall bar repeats backend + fixture with its source");
+    assert.match(html, /后端 hyperbot（version\.json agentBackend） · fixture stub/,
+      "the sub line states where the backend came from");
+    assert.match(html, /class="be-tag">后端 hyperbot<\/span>/, "each card header carries the compact backend tag");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("G7: without a recorded agentBackend the report infers it from the rows (hyperbot-* / jiuwenswarm-only)", () => {
+  // Hyperbot inference: a hyperbot-* row with no agentBackend anywhere.
+  {
+    const dir = tmp();
+    try {
+      writeFileSync(join(dir, "perf-1-installer-size-win.json"), JSON.stringify({
+        ...SIZE_OK,
+        rows: [{ component: "hyperbot", durationMs: 402.1, verdict: "observed", budget: null, sessionKind: "size" }],
+      }));
+      const res = runReport(dir);
+      assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+      const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+      assert.match(html, /<h1>[\s\S]*?<span class="be-badge">后端 hyperbot<\/span>/,
+        "a hyperbot row infers backend hyperbot and the H1 badge says so");
+      assert.ok(!html.includes("fixture"), "no smoke hand-off means no fixture claim");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  // JiuwenSwarm inference: only jiuwenswarm-only components present.
+  {
+    const dir = tmp();
+    try {
+      writeFileSync(join(dir, "perf-3-cold-start-win.json"), JSON.stringify({
+        machine: "ci-test", generatedAt: "t", kind: "cold-start", exitCode: 0,
+        rows: [{ component: "jw-ready", durationMs: 8000, verdict: "ok", budget: 30000, sessionKind: "first" }],
+      }));
+      const res = runReport(dir);
+      assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+      const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+      assert.match(html, /<h1>[\s\S]*?<span class="be-badge">后端 jiuwenswarm<\/span>/,
+        "a jw-ready row infers backend jiuwenswarm");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  // Nothing recorded and nothing to infer from: 未知, never a fabricated backend.
+  {
+    const dir = tmp();
+    try {
+      const res = runReport(dir);
+      assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+      const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+      assert.match(html, /<h1>[\s\S]*?<span class="be-badge">后端 未知<\/span>/,
+        "an empty artifact records no backend — 未知, never a guess");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("G7: the scan-targets hand-off is a fallback source when the size doc has no agentBackend", () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, "perf-1-installer-size-win.json"), JSON.stringify(SIZE_OK));
+    writeFileSync(join(dir, "perf-6-residue-scan-targets-win.json"), JSON.stringify({
+      machine: "ci-test", generatedAt: "t", kind: "residue-scan-targets",
+      appCopy: "C:\\tmp\\a", dataDir: "C:\\tmp\\d",
+      agentBackend: "hyperbot", fixture: "bundled-runtime",
+    }));
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    assert.match(html, /<h1>[\s\S]*?<span class="be-badge">后端 hyperbot · fixture bundled-runtime<\/span>/);
+    assert.match(html, /本次测量的后端（smoke 交接）/, "the source attribute names the smoke hand-off");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("G7: the Hyperbot-only guard rows wear the 新增 marker; long-standing rows do not", () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, "perf-1-installer-size-win.json"), JSON.stringify({
+      ...SIZE_OK,
+      rows: [
+        { component: "installer", durationMs: 587, verdict: "ok", budget: 830, sessionKind: "size" },
+        { component: "hyperbot", durationMs: 402.1, verdict: "observed", budget: null, sessionKind: "size" },
+      ],
+    }));
+    writeFileSync(join(dir, "perf-3-cold-start-win.json"), JSON.stringify({
+      machine: "ci-test", generatedAt: "t", kind: "cold-start", exitCode: 0,
+      rows: [
+        { component: "hyperbot-ready", durationMs: 12600, verdict: "observed", budget: 160000, sessionKind: "first" },
+        { component: "hyperbot-submit", durationMs: 412, verdict: "observed", budget: 30000, sessionKind: "first" },
+      ],
+    }));
+    writeFileSync(join(dir, "perf-4-warm-start-win.json"), JSON.stringify({
+      machine: "ci-test", generatedAt: "t", kind: "warm-start", exitCode: 0,
+      rows: [
+        { component: "hyperbot-dispatch", durationMs: 88, verdict: "observed", budget: null, sessionKind: "warm" },
+        { component: "shell-boot", durationMs: 2100, verdict: "ok", budget: 8000, sessionKind: "warm" },
+      ],
+    }));
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const dot = '<span class="newdot" aria-hidden="true"></span><span class="new-tag">新增</span> ';
+    for (const c of ["hyperbot", "hyperbot-ready", "hyperbot-submit", "hyperbot-dispatch"]) {
+      assert.ok(html.includes(`<td>${dot}${c}`), `${c} must wear the 新增 marker`);
+    }
+    assert.ok(!html.includes(`<td>${dot}installer`) && !html.includes(`<td>${dot}shell-boot`),
+      "long-standing rows never get the 新增 marker");
+    assert.ok(html.includes(".newdot {") && html.includes(".new-tag {"),
+      "the marker's CSS ships with the report (self-contained)");
+    assert.ok(html.includes(".be-badge {") && html.includes(".be-tag {"),
+      "the backend badges' CSS ships with the report");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
