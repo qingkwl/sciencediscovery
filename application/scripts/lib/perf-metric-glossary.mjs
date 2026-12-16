@@ -10,7 +10,8 @@
 //   ③④ used to be a SUM of overlapping components (agent-ready runs
 //      module-load -> AGENT-READY and therefore CONTAINS shell-boot), which
 //      made the card's big number several times the launch a user waits. They
-//      are now the SINGLE span the owner hand-times — ③ wizard-ui-ready,
+//      are now the SINGLE span the owner hand-times — ③ wizard-ui-ready
+//      (B 口径 2026-12-16: startupFlow-enter → UI-PAINTED screen=setup),
 //      ④ ui-ready — and the components below are a breakdown, never a sum.
 //   ⑤ is a SINGLE window row and must never be summed, because its segments
 //      nest: agent-build wraps skills-list/skills-import, and first-byte
@@ -78,8 +79,8 @@ export const METRIC_GLOSSARY = [
     id: "session-first",
     title: "③ 首次初始化",
     aggregation: "single",
-    means: "装完之后第一次打开应用，用户等了多久——从点「下一步」到「自定义模型配置」页面出现。",
-    how: "取单值：wizard-ui-ready 那一行（点「下一步」→ 自定义模型配置页出图），和人工掐秒表量的是同一段。",
+    means: "装完之后第一次打开应用，用户等了多久——从「正在准备工作环境」加载页出现，到「选择一个模型提供方」配置页出现。",
+    how: "取单值：wizard-ui-ready 那一行（startupFlow-enter → UI-PAINTED screen=setup，即「正在准备工作环境」→「选择一个模型提供方」），和人工掐秒表量的是同一段（B 口径 2026-12-16 确认）。",
     trap: "绝不能把下面各组件相加：agent-ready 从 module-load 量到 AGENT-READY，本身就包住了 shell-boot 和 ui-ready，相加会把同一次启动算好几遍——相加的结果不是墙上时钟，也不是用户等了多久。下面只列「起点、终点都落在这段窗口内」的组件，窗口外（起点在窗口前或终点在窗口后）的已忽略。这一项只看无用户数据冷启动——CI 机器都是新的。",
   },
   {

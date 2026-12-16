@@ -394,6 +394,32 @@ export function componentDurations(session) {
     ? session.slice(0, firstChat.endIdx >= 0 ? firstChat.endIdx + 1 : session.length)
     : session;
   for (const pair of PAIRS) {
+    // [SD-PERF] G1/G3 Hyperbot-only rows describe the EMBEDDED Hyperbot
+    // runtime (stack readiness, submit round trip, dispatch). Emit them only
+    // when the session's own lines prove Hyperbot actually ran:
+    //   - hyperbot-ready is a STACK pair: the stack emits hyperbot-start /
+    //     hyperbot-ready when it starts the bundled runtime, and
+    //     hyperbot-skipped when it does not (external URL / JiuwenSwarm /
+    //     source mode). The skipped marker keeps the row (componentSkipped
+    //     turns it into skipped) so an external-runtime launch never reads
+    //     as a hang; no stack stamp at all means "not a Hyperbot launch" and
+    //     the row does not exist.
+    //   - hyperbot-submit / hyperbot-dispatch are API pairs: they exist only
+    //     when the api side wrote a hyperbot stamp (submit enter/done or the
+    //     fixed-route mark), or when the bundled runtime started (stack
+    //     hyperbot-start). A JiuwenSwarm / source-mode / old log has neither
+    //     and emits no row (same shape as a Linux api-only judgement emitting
+    //     no shell rows).
+    if (pair.hyperbotOnly) {
+      const stackHas = (ev) => session.some((e) => e.domain === "stack" && e.event === ev);
+      const apiHas = (ev) => session.some((e) => e.domain === "api" && e.event === ev);
+      const emit = pair.component === "hyperbot-ready"
+        ? (stackHas("hyperbot-start") || stackHas("hyperbot-ready") || stackHas("hyperbot-skipped"))
+        : (stackHas("hyperbot-start") || stackHas("hyperbot-ready")
+          || apiHas("hyperbot-submit-enter") || apiHas("hyperbot-submit-done")
+          || apiHas("hyperbot-fixed-route-mark"));
+      if (!emit) continue;
+    }
     // Only launch-domain pairs belong to the launch window: api-domain rows
     // are the first-chat measurement, a different window entirely, so the
     // launch window never classifies them.
@@ -884,12 +910,17 @@ function missing(pair, end, from = pair.from, session = null) {
         : `${from[1]} (${from[0]}) not in log — this launch did not go through the first-run wizard, so the row does not apply`,
     };
   }
+  // [SD-PERF] G1/G3 hyperbotOnly pairs reach this function only on sessions
+  // that carry Hyperbot runtime evidence (componentDurations skips the others),
+  // so the generic "event not in log" below is the honest statement: the
+  // runtime ran and the event never arrived — a hang.
   return {
     component: pair.component,
     durationMs: null,
     missing: `${end} event ${ev[1]} (${ev[0]}) not in log`,
   };
 }
+
 
 // Same domain -> offset difference (domain-local, exact). Cross domain ->
 // wall-clock difference (both lines carry or inherit ISO timestamps).
@@ -1041,6 +1072,18 @@ const PAIRS = [
   // the window — the accounting below names the gaps instead, and this row
   // is the total every gap reconciles against.
   { component: "first-chat-e2e", from: ["api", "run-enqueue-enter"], to: ["api", "first-chat-run-end-mark"] },
+  // [SD-PERF] G1 Hyperbot 内嵌 runtime 就绪段（D1 §4）：stack 已有打点
+  // start-stack.mjs:837/850，此前未进 PAIRS / 预算。hang 线取 160s(win)/100s
+  // 之外（代码超时 win150/其他90，留余量）。只在打包 Hyperbot 会话出现；
+  // JiuwenSwarm 会话没有 hyperbot-* 事件 → 由 hyperbot-skipped 豁免。
+  { component: "hyperbot-ready", from: ["stack", "hyperbot-start"], to: ["stack", "hyperbot-ready"], hyperbotOnly: true },
+  // [SD-PERF] G3 提交 host execution 往返（agent-build 关闭 → 提交返回）。
+  // 此前落在 idle:build->first-byte 匿名 gap 里，慢在哪无可归因。
+  { component: "hyperbot-submit", from: ["api", "hyperbot-submit-enter"], to: ["api", "hyperbot-submit-done"], hyperbotOnly: true },
+  // [SD-PERF] G3 提交返回到首个模型请求到达网关（含事件流连接 / Worker 启动）。
+  // 终点复用网关已有 model-dispatch-enter；fixed 路由不出该段 → 由
+  // hyperbot-fixed-route mark 豁免（G4）。
+  { component: "hyperbot-dispatch", from: ["api", "hyperbot-submit-done"], to: ["api", "model-dispatch-enter"], hyperbotOnly: true },
 ];
 
 /**

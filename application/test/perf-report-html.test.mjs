@@ -2613,7 +2613,11 @@ test("F62: the README's stated domain count matches the domains in the budget", 
     // It carries a hangMs line too, so leaving it out would read as an orphan
     // and hide the fact that the budget grew a third launch row.
     shell: ["shell-boot", "ui-ready", "wizard-ui-ready", "shell-ui", "warmup-done"],
-    stack: ["unpack", "runner-ready", "memory-graph-ready", "evolve-ready", "api-ready"],
+    // [SD-PERF] G1/G3 hyperbot rows: hyperbot-ready is a stack-domain pair
+    // (hyperbot-start -> hyperbot-ready, both emitted by start-stack.mjs);
+    // hyperbot-submit / hyperbot-dispatch are api-domain pairs (api stamps
+    // emitted by hyperbot-agent.ts / the gateway).
+    stack: ["unpack", "runner-ready", "memory-graph-ready", "evolve-ready", "api-ready", "hyperbot-ready"],
     jw: ["jw-ready", "agent-ready"],
     // first-chat-e2e is the end-to-end window the eight segments sit
     // inside — same api domain, and it must be listed here or the orphan
@@ -2629,7 +2633,8 @@ test("F62: the README's stated domain count matches the domains in the budget", 
     // the whole log, hangMs only in every table.
     api: ["run-enqueue", "run-schedule", "agent-build", "skills-list",
       "skills-import", "model-dispatch", "first-byte", "recording-done",
-      "first-chat-e2e", "first-chat-app", "later-chat-e2e", "later-chat-app"],
+      "first-chat-e2e", "first-chat-app", "later-chat-e2e", "later-chat-app",
+      "hyperbot-submit", "hyperbot-dispatch"],
   };
   const all = new Set();
   for (const sess of Object.values(budget.sessions || {})) {

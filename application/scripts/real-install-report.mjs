@@ -1373,7 +1373,7 @@ const CHAT_ONLY_COMPONENTS = [...new Set([...API_DOMAIN_COMPONENTS, "first-chat-
 // Mirrors the metricSeries branch in perf-report-html.mjs — the two reports
 // must plot the same quantity or their ③ curves stop sharing an axis.
 //
-// ③ = wizard-ui-ready  点「下一步」→ 自定义模型配置页（无用户数据冷启动）
+// ③ = wizard-ui-ready  「正在准备工作环境」→「选择一个模型提供方」（无用户数据冷启动，B 口径 2026-12-16）
 // ④ = ui-ready         「正在准备工作环境」→ 对话界面（热启动）
 //
 // These replace the SUM of that launch's components, which is not a span at
@@ -2264,7 +2264,7 @@ const COMPARABILITY = {
   // sum: the component table underneath only lists the rows whose start AND
   // end fall inside that window (judgeSession drops the rest), so summing
   // them would double-count overlapping segments and stray outside the span.
-  "session-first": "同一口径：取单值 wizard-ui-ready（点「下一步」→ 自定义模型配置页出图），和人工掐秒表是同一段；下方组件只列起点、终点都落在这段窗口内的。",
+  "session-first": "同一口径：取单值 wizard-ui-ready（「正在准备工作环境」→「选择一个模型提供方」出图，startupFlow-enter → UI-PAINTED screen=setup），和人工掐秒表是同一段；下方组件只列起点、终点都落在这段窗口内的。",
   "session-warm": "同一口径：取单值 ui-ready（「正在准备工作环境」→ 对话界面出图），和人工掐秒表是同一段；下方组件只列起点、终点都落在这段窗口内的。",
   // ⑤'s headline is the SOFTWARE's own time: the whole window minus the model
   // segment(s) inside it (first-chat-app), never the whole window — the

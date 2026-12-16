@@ -287,7 +287,7 @@ const LATER_CHAT = ["later-chat-e2e", "later-chat-app"];
 // Mirrors LAUNCH_SPAN_COMPONENT in real-install-report.mjs — the two reports
 // must plot the same quantity or their ③ curves stop sharing an axis.
 //
-// ③ = wizard-ui-ready  点「下一步」→ 自定义模型配置页（无用户数据冷启动）
+// ③ = wizard-ui-ready  「正在准备工作环境」→「选择一个模型提供方」（无用户数据冷启动，B 口径 2026-12-16）
 // ④ = ui-ready         「正在准备工作环境」→ 对话界面（热启动）
 //
 // These replace the SUM of that launch's components, which was never a span:
@@ -324,7 +324,7 @@ const COMPONENT_GLOSS = {
   // The no-user-data twin of ui-ready (SD-PERF-③). A reader who has both rows
   // side by side needs to see that they are not two measurements of one thing:
   // different origin, different screen, different launch.
-  "wizard-ui-ready": "★ 用户感知：点「下一步」→ 自定义模型配置页出图（无用户数据冷启动）",
+  "wizard-ui-ready": "★ 用户感知：「正在准备工作环境」→「选择一个模型提供方」出图（无用户数据冷启动）",
   "shell-ui": "界面自己的渲染耗时：loadUi-loadURL → 界面出图",
   "warmup-done": "AGENT-READY → 预热发起首个对话",
   "run-enqueue": "API 接受提问 → 入队完成",
@@ -344,6 +344,12 @@ const COMPONENT_GLOSS = {
   // A session with no second message reports both rows "not applicable".
   "later-chat-e2e": "★ 整窗：后续对话（同一会话第 2 条起）run-enqueue-enter → run 终态标记 的墙钟跨度（含模型往返时间；多条取最差）",
   "later-chat-app": "★ 大指标：后续对话整窗减去落在窗内的模型段 —— 软件自己花了多久（已去除模型；多条取最差）",
+  // [SD-PERF] G1/G3 hyperbot rows. They only exist on a packaged Hyperbot
+  // launch (a session with no hyperbot-* runtime evidence emits none of them),
+  // so a reader sees them appear/disappear by backend, not by failure.
+  "hyperbot-ready": "内嵌 Hyperbot 运行时从启动到就绪（仅 Hyperbot 包；启动 160s 超时之上判 hang）",
+  "hyperbot-submit": "提交 host execution 的往返：agent-build 结束 → 提交返回（仅 Hyperbot 包）",
+  "hyperbot-dispatch": "提交返回到首个模型请求到达网关：hyperbot-submit-done → model-dispatch-enter（仅 Hyperbot 包；fixed 路由豁免）",
   // The three gates below are SHARED: perf-size-gate.mjs weighs mac/win
   // installers and this PR's Linux binary with the same renderer, and the
   // install/residue gates differ per platform in what they actually sweep.
@@ -1966,7 +1972,7 @@ function trendSectionHtml() {
           // as the number. (Wording is not quoted here: the drift test greps
           // this file for it.)
           //
-          // ③ = wizard-ui-ready  点「下一步」→ 自定义模型配置页（无用户数据冷启动）
+          // ③ = wizard-ui-ready  「正在准备工作环境」→「选择一个模型提供方」（无用户数据冷启动，B 口径 2026-12-16）
           // ④ = ui-ready         「正在准备工作环境」→ 对话界面（热启动）
           //
           // These are the owner's own two definitions, verbatim. Nothing else
@@ -2064,7 +2070,7 @@ function trendSectionHtml() {
           : c.id === "install" ? `${c.rows[0]?.component ?? "install"}（总时长）`
             : isWindow ? `软件自身耗时（已去除模型${chatModelKind}）`
               : isLater ? `软件自身耗时（后续对话 · 已去除模型${chatModelKind}）`
-                : c.id === "session-first" ? "用户感知耗时（点「下一步」→ 自定义模型配置页）"
+                : c.id === "session-first" ? "用户感知耗时（「正在准备工作环境」→「选择一个模型提供方」）"
                   : "用户感知耗时（「正在准备工作环境」→ 对话界面）";
         const semHint = isWindow
           ? "点 = 软件自身耗时实测（整窗 − 模型段，已去除模型；非各段求和——八段互相嵌套，不可相加）· 点色 = 该轮最差判定 · 虚线 = 窗口预算"
