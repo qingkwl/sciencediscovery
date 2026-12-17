@@ -244,7 +244,7 @@ dmg:
 # URL would break every ordinary build unless every caller set it.
 publish:
   - provider: github
-    owner: openJiuwen-ai
+    owner: qingkwl
     repo: sciencediscovery
     # vPrefixedTagName default (v0.3.1) + releaseType draft keep the Windows
     # release cadence. Note: with provider=github the channel file is always
