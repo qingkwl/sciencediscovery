@@ -1,4 +1,4 @@
-name: P-009 Linux perf report one-click
+name: Linux perf report one-click
 
 # The Linux twin of perf-local-metrics-win.ps1 / perf-local-metrics.sh,
 # on a real Linux runner (the dev host runs Windows and cannot execute the
