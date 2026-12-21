@@ -1,0 +1,97 @@
+name: P-009 Linux perf report one-click
+
+# The Linux twin of perf-local-metrics-win.ps1 / perf-local-metrics.sh,
+# on a real Linux runner (the dev host runs Windows and cannot execute the
+# ELF binary). Chain, same order as the win one-click:
+#   1. binary metrics  perf-linux-binary-metrics.mjs  (① size, ② extract,
+#                       ⑥ residue + scan-targets, incl. the P-009 wait)
+#   2. first-chat      perf-smoke-linux.sh             (⑤, one real chat
+#                       through the packaged binary, judged by the api gate)
+#   3. reports         perf-report-plan.mjs + perf-report-html.mjs
+# Everything lands in a downloadable artifact. Gate failures do not abort
+# the chain (|| true) — the report is the full picture, like the win twin.
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Architecture"
+        type: choice
+        options: [x86_64, aarch64]
+        default: x86_64
+      skip_chat:
+        description: "Skip the first-chat smoke (⑤ left unmeasured)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    runs-on: ${{ inputs.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+      - name: Fetch the gh CLI (only needed on the arm runner image)
+        run: |
+          command -v gh >/dev/null 2>&1 && echo "gh present" || {
+            echo "gh missing — the binary pull step needs it"
+            exit 2
+          }
+      - name: Resolve the upstream binary (latest successful CI on main)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ inputs.arch }}
+        run: |
+          set -euo pipefail
+          # The binary artifact only exists on runs of the "CI" workflow on
+          # upstream main; pick the newest successful one and record its id
+          # so the report can name its provenance.
+          mkdir -p dist/binary-release
+          RUN_JSON="$(gh api 'repos/openJiuwen-ai/sciencediscovery/actions/runs?branch=main&status=success&per_page=30' --jq '.workflow_runs[] | select(.name == "CI") | .id' | head -1)"
+          [ -n "$RUN_JSON" ] || { echo "no successful CI run on upstream main found"; exit 2; }
+          echo "upstream CI run: $RUN_JSON"
+          gh api "repos/openJiuwen-ai/sciencediscovery/actions/runs/$RUN_JSON/summary" --jq '.additions' >/dev/null 2>&1 || true
+          ART="$(gh api "repos/openJiuwen-ai/sciencediscovery/actions/runs/$RUN_JSON/artifacts?per_page=100" --jq ".artifacts[] | select(.name | test(\"^ScienceDiscovery-.*-linux-$ARCH\$\")) | .id" | head -1)"
+          [ -n "$ART" ] || { echo "no linux-$ARCH binary artifact on run $RUN_JSON"; exit 2; }
+          echo "binary artifact id: $ART"
+          gh api "/repos/openJiuwen-ai/sciencediscovery/actions/artifacts/$ART/zip" > /tmp/binary.zip
+          cd dist/binary-release && unzip -o /tmp/binary.zip && chmod +x ScienceDiscovery-* && cd ../..
+          ls -la dist/binary-release/ | tee binary-provenance.txt
+          echo "run_id=$RUN_JSON artifact_id=$ART" >> binary-provenance.txt
+      - name: Run the metrics gates (①②⑥, incl. the P-009 wait)
+        env:
+          SD_PERF_JSON_DIR: ${{ github.workspace }}/perf-metrics
+          SD_PERF_MACHINE: linux-${{ inputs.arch == 'aarch64' && 'arm64' || 'x64' }}
+        run: |
+          set -euo pipefail
+          BINARY="$(ls dist/binary-release/ScienceDiscovery-*-linux-* | head -1)"
+          node application/scripts/perf-linux-binary-metrics.mjs --binary "$BINARY" || true
+      - name: Run the first-chat smoke (⑤)
+        if: ${{ !inputs.skip_chat }}
+        env:
+          SD_PERF_JSON_DIR: ${{ github.workspace }}/perf-metrics
+          SD_PERF_MACHINE: linux-${{ inputs.arch == 'aarch64' && 'arm64' || 'x64' }}
+        run: |
+          set -euo pipefail
+          BINARY="$(ls dist/binary-release/ScienceDiscovery-*-linux-* | head -1)"
+          bash application/scripts/perf-smoke-linux.sh "$BINARY" --hang-only || true
+      - name: Build the reports
+        run: |
+          set -euo pipefail
+          mkdir -p report-out
+          node application/scripts/perf-report-plan.mjs perf-metrics --out report-out/linux安装包性能报告.html || true
+          node application/scripts/perf-report-html.mjs perf-metrics --out report-out/linux安装包性能报告-详细版.html || true
+          ls -la report-out/
+      - name: Upload the report bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-report-linux-${{ inputs.arch }}-${{ github.run_number }}
+          path: |
+            report-out/
+            perf-metrics/
+            binary-provenance.txt
+          retention-days: 30
