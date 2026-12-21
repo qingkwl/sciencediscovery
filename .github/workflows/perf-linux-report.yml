@@ -10,32 +10,28 @@ name: Linux perf report one-click
 #   3. reports         perf-report-plan.mjs + perf-report-html.mjs
 # Everything lands in a downloadable artifact. Gate failures do not abort
 # the chain (|| true) — the report is the full picture, like the win twin.
+# NOTE: workflow_dispatch inputs are intentionally omitted — a corrupted
+# registration (name degenerating to the file path, dispatch 422) was
+# bisected down to the inputs block. x86_64 is hardcoded instead; the
+# aarch64 choice can come back once the registration is understood.
 on:
   workflow_dispatch:
-    inputs:
-      arch:
-        description: "Architecture"
-        type: choice
-        options: [x86_64, aarch64]
-        default: x86_64
-      skip_chat:
-        description: "Skip the first-chat smoke (⑤ left unmeasured)"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 jobs:
   report:
-    runs-on: ${{ inputs.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      ARCH: x86_64
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22.19.0
-      - name: Fetch the gh CLI (only needed on the arm runner image)
+      - name: Check the gh CLI is present
         run: |
           command -v gh >/dev/null 2>&1 && echo "gh present" || {
             echo "gh missing — the binary pull step needs it"
@@ -44,7 +40,6 @@ jobs:
       - name: Resolve the upstream binary (pinned: PR #2669 verification run)
         env:
           GH_TOKEN: ${{ secrets.CROSS_REPO_GH_TOKEN }}
-          ARCH: ${{ inputs.arch }}
         run: |
           set -euo pipefail
           # Binary source: the CI run that verified PR #2669 (P-009 linux
@@ -64,16 +59,15 @@ jobs:
       - name: Run the metrics gates (①②⑥, incl. the P-009 wait)
         env:
           SD_PERF_JSON_DIR: ${{ github.workspace }}/perf-metrics
-          SD_PERF_MACHINE: linux-${{ inputs.arch == 'aarch64' && 'arm64' || 'x64' }}
+          SD_PERF_MACHINE: linux-x64
         run: |
           set -euo pipefail
           BINARY="$(ls dist/binary-release/ScienceDiscovery-*-linux-* | head -1)"
           node application/scripts/perf-linux-binary-metrics.mjs --binary "$BINARY" || true
       - name: Run the first-chat smoke (⑤)
-        if: ${{ !inputs.skip_chat }}
         env:
           SD_PERF_JSON_DIR: ${{ github.workspace }}/perf-metrics
-          SD_PERF_MACHINE: linux-${{ inputs.arch == 'aarch64' && 'arm64' || 'x64' }}
+          SD_PERF_MACHINE: linux-x64
         run: |
           set -euo pipefail
           BINARY="$(ls dist/binary-release/ScienceDiscovery-*-linux-* | head -1)"
@@ -88,7 +82,7 @@ jobs:
       - name: Upload the report bundle
         uses: actions/upload-artifact@v4
         with:
-          name: perf-report-linux-${{ inputs.arch }}-${{ github.run_number }}
+          name: perf-report-linux-x86_64-${{ github.run_number }}
           path: |
             report-out/
             perf-metrics/
