@@ -52,8 +52,13 @@ jobs:
           ART="$(gh api "repos/openJiuwen-ai/sciencediscovery/actions/runs/$RUN_JSON/artifacts?per_page=100" --jq ".artifacts[] | select(.name | test(\"^ScienceDiscovery-.*-linux-$ARCH\$\")) | .id" | head -1)"
           [ -n "$ART" ] || { echo "no linux-$ARCH binary artifact on run $RUN_JSON"; exit 2; }
           echo "binary artifact id: $ART"
-          gh api "/repos/openJiuwen-ai/sciencediscovery/actions/artifacts/$ART/zip" > /tmp/binary.zip
-          cd dist/binary-release && unzip -o /tmp/binary.zip && chmod +x ScienceDiscovery-* && cd ../..
+          # The upstream CI uploads the raw ELF (single-file artifact, not a
+          # zipped archive — verified: first bytes are 7f454c46). Save it
+          # under its artifact name, chmod, done.
+          OUT="dist/binary-release/ScienceDiscovery-88d0f52-hyperbot-linux-$ARCH"
+          gh api "/repos/openJiuwen-ai/sciencediscovery/actions/artifacts/$ART/zip" > "$OUT"
+          file "$OUT" || true
+          chmod +x "$OUT"
           ls -la dist/binary-release/ | tee binary-provenance.txt
           echo "run_id=$RUN_JSON artifact_id=$ART" >> binary-provenance.txt
       - name: Run the metrics gates (①②⑥, incl. the P-009 wait)
