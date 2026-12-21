@@ -41,27 +41,27 @@ jobs:
             echo "gh missing — the binary pull step needs it"
             exit 2
           }
-      - name: Resolve the upstream binary (latest successful CI on main)
+      - name: Resolve the upstream binary
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.CROSS_REPO_GH_TOKEN }}
           ARCH: ${{ inputs.arch }}
         run: |
           set -euo pipefail
-          # The binary artifact only exists on runs of the "CI" workflow on
-          # upstream main; pick the newest successful one and record its id
-          # so the report can name its provenance.
+          # Binary source: the CI run that verified PR #2669 (the P-009
+          # linux sync) — run 50723979416, binaries built from 88d0f52471
+          # WITH the wait fix. Upstream main's merge-queue runs also carry
+          # artifacts, but the newest one at authoring time was still in
+          # flight; a pinned run is reproducible and names its provenance.
+          RUN_JSON=50723979416
+          echo "upstream CI run: $RUN_JSON (PR #2669 verification run)"
           mkdir -p dist/binary-release
-          RUN_JSON="$(gh api 'repos/openJiuwen-ai/sciencediscovery/actions/runs?branch=main&status=success&per_page=30' --jq '.workflow_runs[] | select(.name == "CI") | .id' | head -1)"
-          [ -n "$RUN_JSON" ] || { echo "no successful CI run on upstream main found"; exit 2; }
-          echo "upstream CI run: $RUN_JSON"
-          gh api "repos/openJiuwen-ai/sciencediscovery/actions/runs/$RUN_JSON/summary" --jq '.additions' >/dev/null 2>&1 || true
           ART="$(gh api "repos/openJiuwen-ai/sciencediscovery/actions/runs/$RUN_JSON/artifacts?per_page=100" --jq ".artifacts[] | select(.name | test(\"^ScienceDiscovery-.*-linux-$ARCH\$\")) | .id" | head -1)"
           [ -n "$ART" ] || { echo "no linux-$ARCH binary artifact on run $RUN_JSON"; exit 2; }
           echo "binary artifact id: $ART"
           gh api "/repos/openJiuwen-ai/sciencediscovery/actions/artifacts/$ART/zip" > /tmp/binary.zip
           cd dist/binary-release && unzip -o /tmp/binary.zip && chmod +x ScienceDiscovery-* && cd ../..
           ls -la dist/binary-release/ | tee binary-provenance.txt
-          echo "run_id=$RUN_JSON artifact_id=$ART" >> binary-provenance.txt
+          echo "run_id=$RUN_JSON artifact_id=$ART (PR #2669, P-009 linux sync verification run)" >> binary-provenance.txt
       - name: Run the metrics gates (①②⑥, incl. the P-009 wait)
         env:
           SD_PERF_JSON_DIR: ${{ github.workspace }}/perf-metrics
