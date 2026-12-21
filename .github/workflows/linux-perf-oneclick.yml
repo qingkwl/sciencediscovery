@@ -37,7 +37,7 @@ jobs:
             echo "gh missing — the binary pull step needs it"
             exit 2
           }
-      - name: Resolve the upstream binary (pinned: PR #2669 verification run)
+      - name: "Resolve the upstream binary (pinned: PR #2669 verification run)"
         env:
           GH_TOKEN: ${{ secrets.CROSS_REPO_GH_TOKEN }}
         run: |
