@@ -1,0 +1,24 @@
+name: P-009 Linux behaviour check
+
+# One-off: run the /proc behavioural case of the Linux P-009 wait on a real
+# Linux runner — the straggler wait/stop path that CI #9260's collector run
+# only exercised in its "no process references" fast path.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  behaviour:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+      - name: Run the Linux P-009 wait behavioural tests
+        run: node --test application/test/perf-uninstall-check-linux.test.mjs
+      - name: Also run the full linux collector test file
+        run: node --test application/test/perf-linux-binary-metrics.test.mjs
