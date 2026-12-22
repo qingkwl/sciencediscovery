@@ -1,0 +1,88 @@
+name: 7th metric real-run verification
+
+# One-off verification on the fork: take the Linux binary built by the PR CI
+# run (it carries the ⑦ prompt-size instrumentation), run the real first-chat
+# smoke against it on a Linux runner, and produce both reports.
+# Not part of the PR branch; lives only on the fork verify branch.
+on:
+  workflow_dispatch:
+    inputs:
+      upstream-run-id:
+        description: Upstream CI run id that holds the x86_64 binary artifact
+        required: true
+        default: "51006196806"
+
+permissions:
+  contents: read
+
+jobs:
+  verify7:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+
+      - name: "Resolve the upstream binary (PR #2741 CI run, x86_64)"
+        env:
+          GH_TOKEN: ${{ secrets.CROSS_REPO_GH_TOKEN }}
+        run: |
+          set -euo pipefail
+          RUN_JSON="${{ inputs['upstream-run-id'] }}"
+          echo "upstream CI run: $RUN_JSON"
+          ART="$(gh api "repos/openJiuwen-ai/sciencediscovery/actions/runs/$RUN_JSON/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.name | test("^ScienceDiscovery-.*-linux-x86_64$")) | .id' | head -1)"
+          [ -n "$ART" ] || { echo "no linux-x86_64 single-file binary artifact on run $RUN_JSON"; exit 2; }
+          echo "binary artifact id: $ART"
+          mkdir -p dist/binary-release
+          OUT="dist/binary-release/ScienceDiscovery-verify7-linux-x86_64"
+          gh api "/repos/openJiuwen-ai/sciencediscovery/actions/artifacts/$ART/zip" > "$OUT"
+          file "$OUT" || true
+          chmod +x "$OUT"
+          ls -la dist/binary-release/ | tee binary-provenance.txt
+          echo "run_id=$RUN_JSON artifact_id=$ART" >> binary-provenance.txt
+
+      - name: "Run the first-chat smoke (⑤) + api gate (writes ⑤ and ⑦ JSON)"
+        env:
+          SD_PERF_JSON_DIR: ${{ github.workspace }}/perf-metrics
+          SD_PERF_MACHINE: linux-x64
+        run: |
+          set -euo pipefail
+          BINARY="$(ls dist/binary-release/ScienceDiscovery-*-linux-x86_64 | head -1)"
+          bash application/scripts/perf-smoke-linux.sh "$BINARY" --hang-only || true
+          echo "--- perf-metrics after smoke:"
+          ls -la perf-metrics/ || true
+
+      - name: "Check the ⑦ prompt-size JSON and show its head"
+        run: |
+          set -euo pipefail
+          F="perf-metrics/perf-7-prompt-size-linux.json"
+          if [ -f "$F" ]; then
+            echo "⑦ JSON present: $F"
+            cat "$F"
+          else
+            echo "⑦ JSON MISSING: $F"
+            echo "--- dir listing:"
+            ls -la perf-metrics/ || true
+          fi
+
+      - name: Build the reports
+        run: |
+          set -euo pipefail
+          mkdir -p report-out
+          node application/scripts/perf-report-plan.mjs perf-metrics --out report-out/linux安装包性能报告.html || true
+          node application/scripts/perf-report-html.mjs perf-metrics --out report-out/linux安装包性能报告-详细版.html || true
+          ls -la report-out/
+          grep -c "提示词数量" report-out/*.html || true
+
+      - name: Upload the verification bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify7-linux-${{ github.run_number }}
+          path: |
+            report-out/
+            perf-metrics/
+            binary-provenance.txt
+          retention-days: 14
