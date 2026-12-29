@@ -2411,6 +2411,11 @@
           "source": "apps/desktop/e2e/remote-hosts.spec.ts",
           "layer": "ui-st",
           "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-remote-runner.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -6049,6 +6054,11 @@
           "source": "apps/desktop/e2e/system-session-environment.spec.ts",
           "layer": "e2e",
           "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-remote-runner.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -6729,6 +6739,11 @@
         },
         {
           "source": "apps/desktop/e2e/system-session-environment.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-remote-runner.spec.ts",
           "layer": "e2e",
           "complexity": "C3"
         }

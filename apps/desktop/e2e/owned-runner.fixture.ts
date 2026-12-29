@@ -34,6 +34,12 @@ type RunnerStub = {
   scientificEnvs: { available: boolean; enabled: boolean; external?: { readOnlyEnforced: boolean; supported: boolean }; languages: string[]; startersReady: boolean; unavailableReason?: string };
   /** What `GET /environment-setup` answers. */
   setup: { error: string | null; message: string; phase: string; state: string };
+  /** What `GET /status` answers: a status and a body. A non-200 answer lets a test prove a rejected token still leaves a machine record. */
+  statusResponse: { body: unknown; status: number };
+  /** Whether `GET /health` refuses the connection, so a test can prove a connect attempt fails without losing the record. */
+  healthDown: boolean;
+  /** Every `Authorization` header the stub received, in arrival order. */
+  authorizationHeaders: string[];
   /** Request bodies of install / uninstall calls, in arrival order, with the environment id. */
   installs: Array<{ environmentId: string; packages: string[] } & Record<string, unknown>>;
   /** Request bodies of \`POST /kernels/teardown\`, in arrival order. */
@@ -87,6 +93,9 @@ export const test = base.extend<{}, { runnerStub: RunnerStub }>({
       seen: [],
       scientificEnvs: { available: true, enabled: true, languages: ["python", "r"], startersReady: true },
       setup: { error: null, message: "", phase: "complete", state: "ready" },
+      statusResponse: { body: {}, status: 200 },
+      healthDown: false,
+      authorizationHeaders: [],
       installs: [],
       teardowns: [],
       teardownResponse: { body: {}, status: 200 },
@@ -102,6 +111,9 @@ export const test = base.extend<{}, { runnerStub: RunnerStub }>({
         fixture.corruptSnapshot = false;
         fixture.scientificEnvs = { available: true, enabled: true, external: { readOnlyEnforced: true, supported: true }, languages: ["python", "r"], startersReady: true };
         fixture.setup = { error: null, message: "", phase: "complete", state: "ready" };
+        fixture.statusResponse = { body: {}, status: 200 };
+        fixture.healthDown = false;
+        fixture.authorizationHeaders.length = 0;
         fixture.seen.length = 0;
         fixture.installs.length = 0;
         fixture.teardowns.length = 0;
@@ -118,9 +130,11 @@ export const test = base.extend<{}, { runnerStub: RunnerStub }>({
       const url = request.url ?? "";
       const method = request.method ?? "";
       fixture.seen.push(`${method} ${url}`);
+      if (request.headers.authorization) fixture.authorizationHeaders.push(String(request.headers.authorization));
       let raw = ""; for await (const chunk of request) raw += chunk;
       const body = raw ? JSON.parse(raw) : {};
       if (url === "/health") {
+        if (fixture.healthDown) return json(503, { error: "Owned Runner stub is down" });
         return json(200, {
           platform: "linux", runnerVersion: "owned-stub", sandbox: "bubblewrap", status: "ok",
           scientificEnvs: fixture.scientificEnvs,
@@ -135,6 +149,10 @@ export const test = base.extend<{}, { runnerStub: RunnerStub }>({
         ...fixture.scientificEnvs.external ? { external: fixture.scientificEnvs.external } : {},
       });
       if (url === "/environment-setup" && method === "POST") return json(201, { state: "ready" });
+      if (url === "/status" && method === "GET") return json(fixture.statusResponse.status, fixture.statusResponse.body);
+      if (url === "/resources" && method === "GET") {
+        return json(200, { cpu: { cores: 8, model: "Owned stub CPU", usagePercent: 12.5 }, disks: [{ mountPoint: "/", freeBytes: 50_000_000_000, totalBytes: 100_000_000_000 }], memory: { freeBytes: 8_000_000_000, totalBytes: 16_000_000_000 } });
+      }
       if (url === "/environments" && method === "GET") return json(200, fixture.environments);
       if (url === "/environments/validate-external" && method === "POST") return json(fixture.validation.status, fixture.validation.body);
       if (url === "/environments" && method === "POST") return json(fixture.createResponse.status, fixture.createResponse.body);
