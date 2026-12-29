@@ -139,7 +139,12 @@ export const test = base.extend<{
       SCIENCE_AGENT_DATA_DIR: data, SCIENCE_DISCOVERY_DATA_DIR: data, SCIENCE_AGENT_SAMPLE_SESSION: "0",
       SCIENCE_AGENT_EXECUTOR: executor,
       SCIENCE_AGENT_ACCOUNTS_URL: productEnvironment.ROUND2_ACCOUNTS_URL ?? "http://127.0.0.1:1",
-      SCIENCE_AGENT_MEMORY_GRAPH_AVAILABLE: "0", SCIENCE_AGENT_MEMORY_GRAPH_URL: "http://127.0.0.1:1", SCIENCE_AGENT_RUNNER_URL: runnerOrigin ?? "http://127.0.0.1:1", SCIENCE_AGENT_RUNNER_TOKEN: runnerToken,
+      SCIENCE_AGENT_MEMORY_GRAPH_AVAILABLE: "0", SCIENCE_AGENT_MEMORY_GRAPH_URL: "http://127.0.0.1:1",
+      // A spec that owns a loopback Runner stand-in names it here; the real-Runner
+      // path (`ROUND2_REAL_RUNNER`) otherwise wins, and a spec with neither gets an
+      // unreachable address so Runner calls fail fast instead of hanging.
+      SCIENCE_AGENT_RUNNER_URL: productEnvironment.SCIENCE_AGENT_RUNNER_URL ?? runnerOrigin ?? "http://127.0.0.1:1",
+      SCIENCE_AGENT_RUNNER_TOKEN: productEnvironment.SCIENCE_AGENT_RUNNER_TOKEN ?? runnerToken,
       HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "", http_proxy: "", https_proxy: "", all_proxy: "" };
     const start = (args: string[], cwd = root, extra = {}) => {
       const child = spawn(process.execPath, args, { cwd, env: { ...env, ...extra }, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });

@@ -4519,6 +4519,11 @@
           "source": "services/runner/src/github-token.test.ts",
           "layer": "ut",
           "complexity": "C2"
+        },
+        {
+          "source": "apps/desktop/e2e/system-managed-environments.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -6345,6 +6350,11 @@
           "source": "services/api/src/runner-management.test.ts",
           "layer": "ut",
           "complexity": "C2"
+        },
+        {
+          "source": "apps/desktop/e2e/system-managed-environments.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -7008,6 +7018,11 @@
           "source": "services/runner/src/environment-store.test.ts",
           "layer": "ut",
           "complexity": "C2"
+        },
+        {
+          "source": "apps/desktop/e2e/system-managed-environments.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -7665,6 +7680,40 @@
         },
         {
           "source": "apps/desktop/e2e/system-network-github.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
+        }
+      ]
+    },
+    {
+      "source": "apps/desktop/src/views/settings/EnvironmentSettings.tsx",
+      "risk": "P1",
+      "owner": "desktop",
+      "tests": [
+        {
+          "source": "apps/desktop/tests/migrated-settings.test.tsx",
+          "layer": "ut",
+          "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-managed-environments.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
+        }
+      ]
+    },
+    {
+      "source": "services/api/src/environment-sources.ts",
+      "risk": "P0",
+      "owner": "api",
+      "tests": [
+        {
+          "source": "services/api/src/environment-sources.test.ts",
+          "layer": "ut",
+          "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-managed-environments.spec.ts",
           "layer": "e2e",
           "complexity": "C3"
         }
