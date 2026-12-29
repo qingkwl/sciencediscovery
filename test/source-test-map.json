@@ -2161,6 +2161,11 @@
           "source": "apps/desktop/tests/github-access-settings.test.tsx",
           "layer": "ut",
           "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-network-github.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -4550,6 +4555,11 @@
           "source": "services/api/src/github-access-api.test.ts",
           "layer": "st",
           "complexity": "C2"
+        },
+        {
+          "source": "apps/desktop/e2e/system-network-github.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -5521,6 +5531,11 @@
           "source": "services/api/src/agent-run/github-read-token.test.ts",
           "layer": "ut",
           "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-network-github.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -6007,6 +6022,11 @@
         },
         {
           "source": "apps/desktop/e2e/system-permission-card.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-network-github.spec.ts",
           "layer": "e2e",
           "complexity": "C3"
         }
@@ -6676,6 +6696,11 @@
           "source": "apps/desktop/e2e/system-permission-card.spec.ts",
           "layer": "e2e",
           "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-network-github.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -6699,6 +6724,11 @@
         {
           "source": "services/api/src/github-access-api.test.ts",
           "layer": "st",
+          "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-network-github.spec.ts",
+          "layer": "e2e",
           "complexity": "C3"
         }
       ]
@@ -7046,6 +7076,11 @@
           "source": "services/runner/src/local-context-mounts.test.ts",
           "layer": "ut",
           "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-network-github.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -7241,6 +7276,11 @@
           "source": "services/runner/src/github-token.test.ts",
           "layer": "ut",
           "complexity": "C2"
+        },
+        {
+          "source": "apps/desktop/e2e/system-network-github.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -7574,6 +7614,57 @@
         },
         {
           "source": "apps/desktop/e2e/system-evolve-unisolated.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
+        }
+      ]
+    },
+    {
+      "source": "packages/schema/src/sandbox-network.ts",
+      "risk": "P0",
+      "owner": "schema",
+      "tests": [
+        {
+          "source": "packages/schema/src/sandbox-network.test.ts",
+          "layer": "ut",
+          "complexity": "C1"
+        },
+        {
+          "source": "apps/desktop/e2e/system-network-github.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
+        }
+      ]
+    },
+    {
+      "source": "services/api/src/store/sandbox-network.ts",
+      "risk": "P0",
+      "owner": "api",
+      "tests": [
+        {
+          "source": "services/api/src/sandbox-network-settings.test.ts",
+          "layer": "ut",
+          "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-network-github.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
+        }
+      ]
+    },
+    {
+      "source": "services/api/src/agent-run/sandbox-network-consent.ts",
+      "risk": "P0",
+      "owner": "api",
+      "tests": [
+        {
+          "source": "services/api/src/agent-run/sandbox-network-consent.test.ts",
+          "layer": "ut",
+          "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-network-github.spec.ts",
           "layer": "e2e",
           "complexity": "C3"
         }
