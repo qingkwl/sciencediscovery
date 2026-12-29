@@ -1291,6 +1291,11 @@
           "source": "apps/desktop/tests/tool-cards.test.tsx",
           "layer": "ut",
           "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-permission-card.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -5443,6 +5448,11 @@
           "source": "services/api/src/agent-run/tool-disposition.test.ts",
           "layer": "ut",
           "complexity": "C2"
+        },
+        {
+          "source": "apps/desktop/e2e/system-permission-card.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -5972,6 +5982,11 @@
         },
         {
           "source": "apps/desktop/e2e/system-approval-mode.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-permission-card.spec.ts",
           "layer": "e2e",
           "complexity": "C3"
         }
@@ -6634,6 +6649,11 @@
         },
         {
           "source": "apps/desktop/e2e/system-approval-mode.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-permission-card.spec.ts",
           "layer": "e2e",
           "complexity": "C3"
         }
@@ -7365,6 +7385,33 @@
         {
           "source": "services/api/src/server.test.ts",
           "layer": "st",
+          "complexity": "C3"
+        }
+      ]
+    },
+    {
+      "source": "services/api/src/permissions/index.ts",
+      "risk": "P2",
+      "owner": "api",
+      "tests": [
+        {
+          "source": "services/api/src/agent-run/hyperbot-agent.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        },
+        {
+          "source": "services/api/src/specialist-runtime/runtime.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        },
+        {
+          "source": "services/api/src/ssh-host-api.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        },
+        {
+          "source": "apps/desktop/e2e/system-permission-card.spec.ts",
+          "layer": "e2e",
           "complexity": "C3"
         }
       ]
