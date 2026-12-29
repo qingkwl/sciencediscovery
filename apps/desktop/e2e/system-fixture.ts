@@ -68,7 +68,7 @@ export const test = base.extend<{
   }, { auto: true }],
   product: [async ({ productEnvironment }, use) => {
     const executor = productEnvironment.SCIENCE_AGENT_EXECUTOR ?? process.env.ROUND2_SYSTEM_EXECUTOR ?? "jiuwenswarm";
-    if (executor !== "jiuwenswarm" && executor !== "hyperbot") {
+    if (executor !== "jiuwenswarm" && executor !== "hyperbot" && executor !== "native") {
       throw new Error(`Unsupported Desktop ST executor: ${executor}`);
     }
     // Adapter contract specs provide their own HTTP boundary fixture explicitly.

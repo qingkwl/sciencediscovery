@@ -5969,6 +5969,11 @@
           "source": "services/api/src/http/archive-configuration.test.ts",
           "layer": "ut",
           "complexity": "C2"
+        },
+        {
+          "source": "apps/desktop/e2e/system-approval-mode.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -6626,6 +6631,11 @@
           "source": "test/api/evolve-lifecycle.st.test.ts",
           "layer": "st",
           "complexity": "C4"
+        },
+        {
+          "source": "apps/desktop/e2e/system-approval-mode.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -7264,6 +7274,67 @@
       "tests": [
         {
           "source": "services/runner/src/version.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        }
+      ]
+    },
+    {
+      "source": "services/runner/src/index.ts",
+      "risk": "P1",
+      "owner": "runner",
+      "tests": [
+        {
+          "source": "services/api/src/server.test.ts",
+          "layer": "st",
+          "complexity": "C3"
+        },
+        {
+          "source": "packages/executor/src/remote-provisioner.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        }
+      ]
+    },
+    {
+      "source": "services/runner/src/platform/index.ts",
+      "risk": "P1",
+      "owner": "runner",
+      "tests": [
+        {
+          "source": "services/runner/src/platform/posix.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        },
+        {
+          "source": "services/runner/src/platform/win32.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        },
+        {
+          "source": "services/runner/src/direct-execution-host-shell.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        },
+        {
+          "source": "services/runner/src/direct-execution-windows.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        }
+      ]
+    },
+    {
+      "source": "services/runner/src/platform/types.ts",
+      "risk": "P1",
+      "owner": "runner",
+      "tests": [
+        {
+          "source": "services/runner/src/platform/posix.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        },
+        {
+          "source": "services/runner/src/platform/win32.test.ts",
           "layer": "ut",
           "complexity": "C2"
         }
