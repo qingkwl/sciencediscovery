@@ -42,6 +42,11 @@
           "source": "application/test/shell-build-process.st.test.ts",
           "layer": "st",
           "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-evolve-unisolated.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -1812,6 +1817,11 @@
         {
           "source": "apps/desktop/tests/evolve-ui.test.tsx",
           "layer": "ut",
+          "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-evolve-unisolated.spec.ts",
+          "layer": "e2e",
           "complexity": "C3"
         }
       ]
@@ -3614,6 +3624,11 @@
           "source": "packages/evolve/src/command.test.ts",
           "layer": "ut",
           "complexity": "C2"
+        },
+        {
+          "source": "apps/desktop/e2e/system-evolve-unisolated.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -5593,6 +5608,11 @@
           "source": "test/api/evolve-lifecycle.st.test.ts",
           "layer": "st",
           "complexity": "C4"
+        },
+        {
+          "source": "apps/desktop/e2e/system-evolve-unisolated.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -7466,6 +7486,96 @@
           "source": "packages/schema/src/workspace-ignore.test.ts",
           "layer": "ut",
           "complexity": "C2"
+        }
+      ]
+    },
+    {
+      "source": "services/api/src/evolution/preflight.ts",
+      "risk": "P0",
+      "owner": "api",
+      "tests": [
+        {
+          "source": "services/api/src/evolution/preflight.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        },
+        {
+          "source": "apps/desktop/e2e/system-evolve-unisolated.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
+        }
+      ]
+    },
+    {
+      "source": "services/api/src/evolution/sandbox.ts",
+      "risk": "P0",
+      "owner": "api",
+      "tests": [
+        {
+          "source": "services/api/src/evolution/sandbox.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        },
+        {
+          "source": "apps/desktop/e2e/system-evolve-unisolated.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
+        }
+      ]
+    },
+    {
+      "source": "services/api/src/evolution/availability.ts",
+      "risk": "P1",
+      "owner": "api",
+      "tests": [
+        {
+          "source": "services/api/src/evolution/availability.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        },
+        {
+          "source": "services/api/src/evolution/availability-clients.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        },
+        {
+          "source": "apps/desktop/e2e/system-evolve-unisolated.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
+        }
+      ]
+    },
+    {
+      "source": "services/api/src/evolution/proposal.ts",
+      "risk": "P0",
+      "owner": "api",
+      "tests": [
+        {
+          "source": "services/api/src/evolution/proposal.test.ts",
+          "layer": "ut",
+          "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-evolve-unisolated.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
+        }
+      ]
+    },
+    {
+      "source": "application/src/direct-execution.ts",
+      "risk": "P0",
+      "owner": "application",
+      "tests": [
+        {
+          "source": "application/test/direct-execution.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        },
+        {
+          "source": "apps/desktop/e2e/system-evolve-unisolated.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     }
