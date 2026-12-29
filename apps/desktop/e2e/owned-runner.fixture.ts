@@ -36,6 +36,10 @@ type RunnerStub = {
   setup: { error: string | null; message: string; phase: string; state: string };
   /** Request bodies of install / uninstall calls, in arrival order, with the environment id. */
   installs: Array<{ environmentId: string; packages: string[] } & Record<string, unknown>>;
+  /** Request bodies of \`POST /kernels/teardown\`, in arrival order. */
+  teardowns: Array<{ reason: string; sessionId: string }>;
+  /** What \`POST /kernels/teardown\` answers; a non-200 status lets a test prove the write survives a failed teardown. */
+  teardownResponse: { body: unknown; status: number };
   /** What `POST /environments/validate-external` answers: a status and a body. */
   validation: { body: unknown; status: number };
   /** Reset the ledgers and the answers to their defaults. Called before every test. */
@@ -84,6 +88,8 @@ export const test = base.extend<{}, { runnerStub: RunnerStub }>({
       scientificEnvs: { available: true, enabled: true, languages: ["python", "r"], startersReady: true },
       setup: { error: null, message: "", phase: "complete", state: "ready" },
       installs: [],
+      teardowns: [],
+      teardownResponse: { body: {}, status: 200 },
       authorizations: [],
       createResponse: { body: {}, status: 201 },
       installResponse: { body: {}, status: 201 },
@@ -98,6 +104,8 @@ export const test = base.extend<{}, { runnerStub: RunnerStub }>({
         fixture.setup = { error: null, message: "", phase: "complete", state: "ready" };
         fixture.seen.length = 0;
         fixture.installs.length = 0;
+        fixture.teardowns.length = 0;
+        fixture.teardownResponse = { body: {}, status: 200 };
         fixture.authorizations.length = 0;
         fixture.createResponse = { body: {}, status: 201 };
         fixture.installResponse = { body: {}, status: 201 };
@@ -156,6 +164,11 @@ export const test = base.extend<{}, { runnerStub: RunnerStub }>({
         if (fixture.installResponse.status !== 201) return json(fixture.installResponse.status, fixture.installResponse.body);
         const next = revision(`rev-owned-${fixture.installs.length}`, install[1]!, Array.isArray(body.packages) ? body.packages : []);
         return json(201, next);
+      }
+      if (url === "/kernels/teardown" && method === "POST") {
+        fixture.teardowns.push({ reason: String(body.reason), sessionId: String(body.sessionId) });
+        if (fixture.teardownResponse.status !== 200) return json(fixture.teardownResponse.status, fixture.teardownResponse.body);
+        return json(200, { count: 1, reason: String(body.reason) });
       }
       return json(404, { error: "Owned Runner stub has no such route" });
     });

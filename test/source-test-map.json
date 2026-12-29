@@ -5541,6 +5541,11 @@
           "source": "apps/desktop/e2e/system-network-github.spec.ts",
           "layer": "e2e",
           "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-session-environment.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -6037,6 +6042,11 @@
         },
         {
           "source": "apps/desktop/e2e/system-network-github.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-session-environment.spec.ts",
           "layer": "e2e",
           "complexity": "C3"
         }
@@ -6714,6 +6724,11 @@
         },
         {
           "source": "apps/desktop/e2e/system-network-github.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-session-environment.spec.ts",
           "layer": "e2e",
           "complexity": "C3"
         }
