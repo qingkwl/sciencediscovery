@@ -249,10 +249,15 @@ test.describe("M09-02 permission card: allow once, allow this kind and deny, thr
       const names = listing.map((entry) => entry.path ?? entry.name ?? "");
       expect(names.some((name) => name.endsWith("owned-deny.txt"))).toBe(true);
       // The conversation is still open: a fresh turn runs and completes.
+      const before = (await runs(product, sessionId)).length;
       product.protocol.toolCalls.length = 0;
       await page.locator(".composer textarea").fill("Thanks, that is all for now.");
       await page.getByRole("button", { name: "Send", exact: true }).click();
-      await waitForRun(product, sessionId, "completed");
+      // Wait for the *new* run, not the already-completed one it follows.
+      await expect.poll(async () => {
+        const list = await runs(product, sessionId);
+        return list.length > before && list.at(-1)?.status === "completed";
+      }, { timeout: 45_000 }).toBe(true);
       expect((await runs(product, sessionId)).length).toBe(2);
       await expect(page.locator(".permission-card")).toHaveCount(0);
     } finally {
