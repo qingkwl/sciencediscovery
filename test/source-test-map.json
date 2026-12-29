@@ -5899,6 +5899,11 @@
           "source": "services/api/src/http/error-classification.test.ts",
           "layer": "ut",
           "complexity": "C2"
+        },
+        {
+          "source": "apps/desktop/e2e/system-external-environment.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -6994,6 +6999,11 @@
           "source": "services/runner/src/environment-access.test.ts",
           "layer": "ut",
           "complexity": "C2"
+        },
+        {
+          "source": "apps/desktop/e2e/system-external-environment.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -7108,6 +7118,11 @@
           "source": "services/runner/src/external-environment.test.ts",
           "layer": "ut",
           "complexity": "C2"
+        },
+        {
+          "source": "apps/desktop/e2e/system-external-environment.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
         }
       ]
     },
@@ -7697,6 +7712,11 @@
         },
         {
           "source": "apps/desktop/e2e/system-managed-environments.spec.ts",
+          "layer": "e2e",
+          "complexity": "C3"
+        },
+        {
+          "source": "apps/desktop/e2e/system-external-environment.spec.ts",
           "layer": "e2e",
           "complexity": "C3"
         }

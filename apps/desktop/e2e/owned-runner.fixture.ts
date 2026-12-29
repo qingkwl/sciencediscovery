@@ -6,7 +6,7 @@ import { test as base, expect } from "./system-fixture.js";
 type StubEnvironment = {
   createdAt: string;
   currentRevisionId: string;
-  external?: { authorized?: boolean; interpreterPath: string; readOnlyEnforced: boolean };
+  external?: { authorized?: boolean; installAuthorized?: boolean; interpreterPath: string; readOnlyEnforced: boolean };
   id: string;
   kind: "external" | "task";
   language: "python" | "r";
@@ -16,10 +16,16 @@ type StubEnvironment = {
 };
 
 type RunnerStub = {
+  /** Request bodies of `PUT /environments/:id/authorization`, in arrival order. */
+  authorizations: Array<{ authorized: unknown; environmentId: string }>;
+  /** What `POST /environments` answers: a status and a body. */
+  createResponse: { body: unknown; status: number };
   /** What `GET /environments` answers. */
   environments: StubEnvironment[];
   /** Whether `GET /environment-revisions` answers with a hash that does not match the snapshot bytes. */
   corruptSnapshot: boolean;
+  /** What `POST /environments/:id/install` answers: a status and a body. */
+  installResponse: { body: unknown; status: number };
   /** Loopback origin the API process is pointed at. */
   origin: string;
   /** Every request line the stub answered, oldest first. */
@@ -30,11 +36,18 @@ type RunnerStub = {
   setup: { error: string | null; message: string; phase: string; state: string };
   /** Request bodies of install / uninstall calls, in arrival order, with the environment id. */
   installs: Array<{ environmentId: string; packages: string[] } & Record<string, unknown>>;
+  /** What `POST /environments/validate-external` answers: a status and a body. */
+  validation: { body: unknown; status: number };
   /** Reset the ledgers and the answers to their defaults. Called before every test. */
   reset: () => void;
 };
 
 const SNAPSHOT = JSON.stringify({ packages: ["numpy==2.3.1"], python: "3.12" });
+const VALID_EXTERNAL = {
+  checkedAt: "2026-12-29T00:00:00.000Z", flavor: "standalone", inputPath: "/opt/owned/bin/python",
+  interpreterPath: "/opt/owned/bin/python3.12", packages: [{ name: "numpy", version: "2.3.1" }],
+  platform: "macos", prefixPath: "/opt/owned", pythonVersion: "3.12.7", status: "valid",
+};
 
 function revision(id: string, environmentId: string, packages: string[]) {
   const bytes = Buffer.from(SNAPSHOT);
@@ -71,16 +84,24 @@ export const test = base.extend<{}, { runnerStub: RunnerStub }>({
       scientificEnvs: { available: true, enabled: true, languages: ["python", "r"], startersReady: true },
       setup: { error: null, message: "", phase: "complete", state: "ready" },
       installs: [],
+      authorizations: [],
+      createResponse: { body: {}, status: 201 },
+      installResponse: { body: {}, status: 201 },
+      validation: { body: VALID_EXTERNAL, status: 200 },
       reset() {
         fixture.environments = [
           { createdAt: "2026-12-29T00:00:00.000Z", currentRevisionId: "rev-numpy-1", id: "env-managed-python", kind: "task", language: "python", name: "Python (managed)", status: "ready", updatedAt: "2026-12-29T00:00:00.000Z" },
           { createdAt: "2026-12-29T00:00:00.000Z", currentRevisionId: "rev-ext-1", external: { interpreterPath: "/opt/owned/bin/python", readOnlyEnforced: true }, id: "env-external", kind: "external", language: "python", name: "Owned external", status: "ready", updatedAt: "2026-12-29T00:00:00.000Z" },
         ];
         fixture.corruptSnapshot = false;
-        fixture.scientificEnvs = { available: true, enabled: true, languages: ["python", "r"], startersReady: true };
+        fixture.scientificEnvs = { available: true, enabled: true, external: { readOnlyEnforced: true, supported: true }, languages: ["python", "r"], startersReady: true };
         fixture.setup = { error: null, message: "", phase: "complete", state: "ready" };
         fixture.seen.length = 0;
         fixture.installs.length = 0;
+        fixture.authorizations.length = 0;
+        fixture.createResponse = { body: {}, status: 201 };
+        fixture.installResponse = { body: {}, status: 201 };
+        fixture.validation = { body: VALID_EXTERNAL, status: 200 };
       },
     };
     fixture.reset();
@@ -89,6 +110,8 @@ export const test = base.extend<{}, { runnerStub: RunnerStub }>({
       const url = request.url ?? "";
       const method = request.method ?? "";
       fixture.seen.push(`${method} ${url}`);
+      let raw = ""; for await (const chunk of request) raw += chunk;
+      const body = raw ? JSON.parse(raw) : {};
       if (url === "/health") {
         return json(200, {
           platform: "linux", runnerVersion: "owned-stub", sandbox: "bubblewrap", status: "ok",
@@ -105,6 +128,8 @@ export const test = base.extend<{}, { runnerStub: RunnerStub }>({
       });
       if (url === "/environment-setup" && method === "POST") return json(201, { state: "ready" });
       if (url === "/environments" && method === "GET") return json(200, fixture.environments);
+      if (url === "/environments/validate-external" && method === "POST") return json(fixture.validation.status, fixture.validation.body);
+      if (url === "/environments" && method === "POST") return json(fixture.createResponse.status, fixture.createResponse.body);
       if (url === "/environment-revisions" && method === "GET") {
         const list = fixture.corruptSnapshot
           ? REVISIONS.map((entry) => ({ ...entry, snapshot: { ...entry.snapshot, hash: "0".repeat(64) } }))
@@ -116,11 +141,19 @@ export const test = base.extend<{}, { runnerStub: RunnerStub }>({
         response.writeHead(200, { "content-type": "application/octet-stream" });
         return response.end(SNAPSHOT);
       }
+      const authorization = url.match(/^\/environments\/([^/]+)\/authorization$/);
+      if (authorization && method === "PUT") {
+        fixture.authorizations.push({ authorized: body.authorized, environmentId: decodeURIComponent(authorization[1]!) });
+        if (typeof body.authorized !== "boolean") return json(400, { error: "authorized must be a boolean" });
+        const target = fixture.environments.find((entry) => entry.id === decodeURIComponent(authorization[1]!));
+        if (!target?.external) return json(404, { error: `Unknown external environment: ${authorization[1]}` });
+        target.external.installAuthorized = body.authorized;
+        return json(200, target);
+      }
       const install = url.match(/^\/environments\/([^/]+)\/(install|uninstall)$/);
       if (install && method === "POST") {
-        let raw = ""; for await (const chunk of request) raw += chunk;
-        const body = raw ? JSON.parse(raw) : {};
         fixture.installs.push({ environmentId: decodeURIComponent(install[1]!), ...body });
+        if (fixture.installResponse.status !== 201) return json(fixture.installResponse.status, fixture.installResponse.body);
         const next = revision(`rev-owned-${fixture.installs.length}`, install[1]!, Array.isArray(body.packages) ? body.packages : []);
         return json(201, next);
       }
